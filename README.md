@@ -197,6 +197,34 @@ PC 写入指令文件，板端 20ms 轮询消费：
 
 ---
 
+## 致谢
+
+Lively 站在这些开源项目的肩膀上，在此逐一感谢：
+
+### 核心组件
+
+- **[Basalt](https://github.com/jesdga95/basalt)** — 本地 LLM/VLM 推理引擎（基于 [Strata](https://github.com/Niko1221/Strata)、[ggml](https://github.com/ggml-org/ggml) / [llama.cpp](https://github.com/ggml-org/llama.cpp)），Lively 的 VLM 决策层直接构建在其分支 [`lxh999/basalt-live-routes`](https://github.com/lxh999/basalt/tree/lxh999/basalt-live-routes) 之上（live 路由 + 图像注入）。
+- **[DeepSeek Harness (dsh)](https://github.com/deepseek-ai/deepseek-harness)** — 对话控制台（:3080），Lively 的自然语言交互入口，`lively_see` / `lively_act` 工具注册于其上。
+- **[Qwen4-35B-A3B](https://huggingface.co/Qwen)** — 决策所用视觉大模型（MoE，A3B 激活）。
+
+### 感知 / 语音
+
+- **[dxcam](https://github.com/ra1nty/DXcam)** — Windows 屏幕捕获（30fps 抓屏），Lively 的感知层基础。
+- **[PyAV](https://github.com/PyAV/PyAV)** / **[FFmpeg](https://ffmpeg.org/)** — NVENC H.264 连续视频编码（模型 video 模态）。
+- **[SoundDevice](https://python-sounddevice.readthedocs.io/)** — 麦克风音频采集。
+- **[webrtcvad](https://github.com/wiseman/py-webrtcvad)** — 语音活动检测（VAD）。
+- **[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)** — 离线语音识别（Paraformer / SenseVoice 模型）。
+- **[faster-whisper](https://github.com/SYSTRAN/faster-whisper)** — ASR 兜底解码。
+
+### 运行 / 构建
+
+- **[NumPy](https://numpy.org/)** — 数组运算（帧差计算、音频处理）。
+- **[Pillow](https://python-pillow.org/)** — 图像编解码。
+- **[PyInstaller](https://pyinstaller.org/)** — 单文件 exe 打包。
+- **[comtypes](https://github.com/enthought/comtypes)** — Windows COM 调用（桌面执行层）。
+
+---
+
 ## License
 
 Apache License 2.0（见 LICENSE 文件）
