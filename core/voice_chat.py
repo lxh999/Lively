@@ -1,0 +1,378 @@
+"""voice_chat.py - persistent voice call for Lively (push button once, keep talking).
+
+Reuses the proven Skydive1 audio layer (MicListener VAD + RemoteASR + TTSEngine) and
+auto-starts the two local voice services if they are not already running:
+  * AstraTTS-next on 127.0.0.1:5000
+  * faster-whisper ASR on 127.0.0.1:5001
+
+Speech is transcribed -> Orchestrator.note_text(source="voice") -> USER trigger
+(dialogue reply + real execution). TTS playback is handled by main.py's reply watcher;
+MicListener's mute_check reads the shared TTSEngine.is_speaking() for half-duplex.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+import numpy as np
+
+SKYDIVE_ROOT = r"D:\Skydive"
+if SKYDIVE_ROOT not in sys.path:
+    sys.path.append(SKYDIVE_ROOT)  # append: never shadow Lively's own modules
+
+import config as _voice_cfg      # D:\Skydive\config.py
+import asr as _asr_mod           # D:\Skydive\asr.py
+import voice as _voice_mod       # D:\Skydive\voice.py
+
+TTS_PORT = 5000
+ASR_PORT = 5001
+TTS_EXE = r"D:\AstraTTS-next\astra-server.exe"
+ASR_SCRIPT = os.path.join(SKYDIVE_ROOT, "asr_server2.py")
+PY_EXE = r"C:\Users\Administrator\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def _port_open(port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.25)
+            return s.connect_ex(("127.0.0.1", port)) == 0
+    except Exception:
+        return False
+
+
+def services_status() -> dict:
+    return {"tts": _port_open(TTS_PORT), "asr": _port_open(ASR_PORT)}
+
+
+def _tts_busy(tts) -> bool:
+    """True only while a *running* TTS engine is actually playing (half-duplex mute).
+
+    A TTS engine that was never started (or whose consumer thread died) keeps items in
+    its queue forever; is_speaking() would then stay True and silence the microphone
+    permanently. Requiring _running avoids that failure mode entirely.
+    """
+    if tts is None or not getattr(tts, "_running", False):
+        return False
+    th = getattr(tts, "_thread", None)
+    speaking_ev = getattr(tts, "_speaking", None)
+    if th is not None and not th.is_alive() and not (speaking_ev is not None and speaking_ev.is_set()):
+        return False  # consumer thread died: queued items will never be played
+    try:
+        return bool(tts.is_speaking())
+    except Exception:
+        return False
+
+
+class VoiceChat:
+    """Always-on microphone call controlled by the console's 语聊 button."""
+
+    def __init__(self, orchestrator, *, tts=None) -> None:
+        self.orch = orchestrator
+        self.tts = tts
+        self._lock = threading.RLock()
+        self.active = False
+        self.status = "idle"      # idle / starting / active / error
+        self.error = ""
+        self.last_asr = ""
+        self.energy_last = 0.0
+        self.energy_peak = 0.0
+        self.sentences = 0
+        self.energy_gate = 0.0
+        self._noise = []
+        self._mic = None
+        self._asr = None
+        self.device = None
+        self._active_since = 0.0
+        # Broadcast (TTS) switch: off = replies stay text-only, skipping the whole speech-synthesis
+        # latency. The reply watcher in main.py checks this before calling tts.say().
+        self.broadcast = True
+        # Barge-in buffer: while TTS is speaking we still record the mic (instead of dropping
+        # the frames), so a second half of a sentence spoken over the reply is not lost. When the
+        # reply finishes, the buffered speech is transcribed and dispatched like any other segment.
+        self._barge = []          # int16 frames captured during TTS playback
+        self._barge_peak = 0.0    # loudest frame energy in the buffer (gate check on flush)
+
+    @property
+    def speaking(self) -> bool:
+        return bool(self.tts and self.tts.is_speaking())
+
+    def _on_energy(self, e: float) -> None:
+        """Per-block RMS from MicListener (int16 scale)."""
+        self.energy_last = e
+        if e > self.energy_peak:
+            self.energy_peak = e
+        if len(self._noise) < 120:   # first ~1.2s of blocks, for the noise floor estimate
+            self._noise.append(e)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            mic = self._mic
+            alive = bool(mic and mic._thread and mic._thread.is_alive())
+            return {
+                "active": self.active,
+                "status": self.status,
+                "error": self.error,
+                "last_asr": self.last_asr,
+                "energy": round(self.energy_last, 1),
+                "energy_peak": round(self.energy_peak, 1),
+                "energy_gate": round(self.energy_gate, 1),
+                "sentences": self.sentences,
+                "mic_alive": alive,
+                "muted": _tts_busy(self.tts),
+                "broadcast": self.broadcast,
+                "device": self.device,
+                "no_signal": bool(self.active and self._active_since
+                                  and time.monotonic() - self._active_since > 5.0
+                                  and self.energy_peak < 1.0),
+                "tts": self._tts_stats(),
+                "services": services_status(),
+            }
+
+    def _tts_stats(self) -> dict:
+        t = self.tts
+        if t is None:
+            return {}
+        st = getattr(t, "stats", {}) or {}
+        return {
+            "first_ms": (st.get("first_chunk_ms") or [0])[-1],
+            "total_ms": (st.get("total_ms") or [0])[-1],
+            "underruns": st.get("underruns", 0),
+            "calls": st.get("say_calls", 0),
+        }
+
+    def toggle(self) -> dict:
+        with self._lock:
+            if self.active or self.status == "starting":
+                self._stop_locked()
+                return self.snapshot()
+        self.start()
+        return self.snapshot()
+
+    def toggle_broadcast(self) -> dict:
+        """Flip the TTS broadcast switch. Off = replies are text-only (no speech latency)."""
+        with self._lock:
+            self.broadcast = not self.broadcast
+            if not self.broadcast and self.tts is not None:
+                try:
+                    self.tts.cancel_current()   # drop anything already queued for speech
+                except Exception:
+                    pass
+            return self.snapshot()
+
+    def set_broadcast(self, on: bool) -> dict:
+        with self._lock:
+            self.broadcast = bool(on)
+            if not on and self.tts is not None:
+                try:
+                    self.tts.cancel_current()
+                except Exception:
+                    pass
+            return self.snapshot()
+
+    def start(self) -> dict:
+        with self._lock:
+            if self.active or self.status == "starting":
+                return self.snapshot()
+            self.status = "starting"
+            self.error = ""
+        # Barge-in flush thread runs for the whole call (not just while the mic worker lives), so
+        # buffered speech is always dispatched once TTS goes quiet. It reads self._asr when it fires.
+        threading.Thread(target=self._barge_flush_loop, daemon=True,
+                         name="lively-barge").start()
+        threading.Thread(target=self._start_worker, daemon=True, name="lively-voicechat").start()
+        return self.snapshot()
+
+    def stop(self) -> dict:
+        with self._lock:
+            self._stop_locked()
+        return self.snapshot()
+
+    def _stop_locked(self) -> None:
+        if self._mic is not None:
+            try:
+                self._mic.stop()
+            except Exception:
+                pass
+            self._mic = None
+        self.active = False
+        self.status = "idle"
+        self.energy_last = 0.0
+        self.energy_peak = 0.0
+        self.energy_gate = 0.0
+        self.sentences = 0
+        self._noise = []
+
+    def _ensure_services(self) -> None:
+        """Start local ASR/TTS services if they are down, then wait until ready."""
+        if not _port_open(TTS_PORT) and os.path.isfile(TTS_EXE):
+            subprocess.Popen([TTS_EXE], cwd=os.path.dirname(TTS_EXE), close_fds=True,
+                             creationflags=CREATE_NEW_PROCESS_GROUP)
+        if not _port_open(ASR_PORT) and os.path.isfile(ASR_SCRIPT):
+            py = PY_EXE if os.path.isfile(PY_EXE) else sys.executable
+            subprocess.Popen([py, "-u", ASR_SCRIPT], cwd=SKYDIVE_ROOT, close_fds=True,
+                             creationflags=CREATE_NEW_PROCESS_GROUP)
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline:
+            if _port_open(TTS_PORT) and _port_open(ASR_PORT):
+                try:
+                    urllib.request.urlopen("http://127.0.0.1:%d/ping" % ASR_PORT, timeout=1.0)
+                    return
+                except Exception:
+                    pass  # ASR process up but still loading the Whisper model
+            time.sleep(0.5)
+        missing = [name for name, ok in services_status().items() if not ok]
+        raise RuntimeError("语音服务未就绪：" + ", ".join(missing))
+
+    def _start_worker(self) -> None:
+        try:
+            self._ensure_services()
+            asr = _asr_mod.RemoteASR(base="http://127.0.0.1:%d" % ASR_PORT)
+            tts = self.tts
+            if tts is None:
+                try:
+                    dev = None
+                    try:
+                        import sounddevice as _sd
+                        dev = _sd.default.device[1]
+                        if dev is None or dev < 0:
+                            dev = None
+                    except Exception:
+                        dev = None
+                    from tts2 import TTSEngine2
+                    tts = TTSEngine2(base_url="http://127.0.0.1:%d" % TTS_PORT, device=dev)
+                    tts.start()
+                except Exception:
+                    tts = None
+            mic = _voice_mod.MicListener(
+                on_speech=lambda pcm, sr: self._on_speech(asr, pcm, sr),
+                mute_check=lambda: _tts_busy(tts),
+                energy_cb=self._on_energy,
+            )
+            # fast endpointing: 200ms of silence ends the utterance (legacy default 450ms)
+            mic._stop_silence_frames = max(1, 200 // mic.frame_ms)
+            mic._pad_frames = max(1, 300 // mic.frame_ms)
+            # Barge-in: while TTS speaks, keep recording instead of dropping the frames, so the
+            # second half of a sentence spoken over the reply is not lost (the "只听半句" bug).
+            mic._barge_cb = lambda pcm: self._on_barge(pcm)
+            mic.start()
+            # 1.2s noise floor -> adaptive gate. Use the 25th percentile (not the max):
+            # opening a device emits a click/pop and startup TTS may already be playing,
+            # neither of which should raise the gate above quiet speech (measured floor ~1-3).
+            self._noise = []
+            time.sleep(1.2)
+            base = float(np.percentile(self._noise, 25)) if self._noise else 1.0
+            mic.energy_gate = min(150.0, max(45.0, base * 3.45))   # floor 15->45, cap 80->150 (user: "raise it more, you decide"). Quiet-room gate is now 45 vs speech RMS ~200-400 => >4x margin so normal speech still passes; noisy rooms scale with base*3.45 up to the 150 cap.
+            self.energy_gate = mic.energy_gate
+            with self._lock:
+                self._asr = asr
+                self.tts = tts
+                self._mic = mic
+                self.device = mic.device
+                self._active_since = time.monotonic()
+                self.active = True
+                self.status = "active"
+        except Exception as e:
+            with self._lock:
+                self.error = str(e)
+                self.status = "error"
+                self.active = False
+
+    def _on_speech(self, asr, pcm: bytes, sr: int) -> None:
+        self.sentences += 1
+        # audio-video anchoring: stamp the moment the user STARTED speaking so the orchestrator can anchor the user_speech event to the frame on screen then ("把这个移到右边" -> which frame is "这个"). Best-effort: never let an anchoring failure break the voice path.
+        try:
+            self.orch.note_speech_start()
+        except Exception:
+            pass
+        # ASR blocks ~1.5s; run off the sounddevice callback thread so capture never stalls.
+        threading.Thread(target=self._transcribe_and_dispatch,
+                         args=(asr, pcm, sr), daemon=True).start()
+
+    def _on_barge(self, pcm: bytes) -> None:
+        """A frame captured while TTS was speaking: buffer it for the barge-in flush."""
+        with self._lock:
+            # audio-video anchoring for barge-in speech too (the user spoke over the reply). Stamp only on the FIRST buffered frame of a burst (the burst start = speech onset); later frames of the same burst keep the original onset. Best-effort.
+            if not self._barge:
+                try:
+                    self.orch.note_speech_start()
+                except Exception:
+                    pass
+            self._barge.append(pcm)
+            if len(self._barge) > 400:      # ~12s of 30ms frames: cap the buffer
+                self._barge = self._barge[-400:]
+
+    def _barge_flush_loop(self) -> None:
+        """When TTS goes quiet after a barge-in buffer, transcribe + dispatch it as one segment.
+
+        A failed/empty transcription keeps the buffer (capped) so a transient ASR hiccup does not
+        drop the user's second half; the next flush retry picks it up again. The speech-onset stamp is cleared once the burst is flushed so the next barge-in burst re-stamps its own onset.
+        """
+        while True:
+            time.sleep(0.15)
+            with self._lock:
+                if not self._barge or _tts_busy(self.tts):
+                    continue
+                buf = b"".join(self._barge)
+                self._barge = []
+                asr = self._asr
+            if asr is None or len(buf) < int(16000 * 0.25) * 2:   # no ASR yet / shorter than ~0.25s: not speech
+                continue
+            self.sentences += 1
+            try:
+                text = (asr.transcribe(self._boost(buf), 16000) or "").strip()
+            except Exception:
+                text = ""
+            if text:
+                with self._lock:
+                    self.last_asr = text
+                self.orch.note_voice(text)
+                # clear the onset stamp so the next barge-in burst re-stamps (best-effort)
+                try:
+                    self.orch.note_speech_end()
+                except Exception:
+                    pass
+            else:
+                # empty/failed transcription: keep the buffer for the next retry (capped)
+                with self._lock:
+                    self._barge = [buf][-400:]
+
+    @staticmethod
+    def _boost(pcm: bytes, target_rms: float = 500.0) -> bytes:
+        """Normalize quiet speech up to a healthy RMS so Whisper's energy precheck
+        does not reject a low-gain microphone. Capped at 8x: amplifying noise more than
+        that distorted short words ("喂喂" was heard as "拜拜"). Silence is left alone."""
+        arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        if arr.size == 0:
+            return pcm
+        rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
+        if rms < 2.0:
+            return pcm
+        if rms < target_rms:
+            gain = min(8.0, target_rms / rms)
+            arr = np.clip(arr * gain, -32768.0, 32767.0)
+        return arr.astype(np.int16).tobytes()
+
+    def _transcribe_and_dispatch(self, asr, pcm: bytes, sr: int) -> None:
+        try:
+            text = (asr.transcribe(self._boost(pcm), sr) or "").strip()
+        except Exception as e:
+            with self._lock:
+                self.error = "ASR 失败：%s" % e
+            return
+        if not text:
+            return
+        with self._lock:
+            self.last_asr = text
+        # Voice is streamed into the dialogue brains segment by segment (the user's rule): each VAD segment goes to the orchestrator's voice path, which rotates between chat1/chat2 so a long utterance split by endpointing lands half on one brain and half on the other. No global cancel here - the router's scoped cancel only touches the chat branches, so the coord brain's ongoing thinking is never interrupted by a new voice segment.
+        self.orch.note_voice(text)
+
+    def note_voice(self, text: str) -> None:
+        """Feed a voice segment into the orchestrator's streaming voice path."""
+        self.orch.note_voice(text)
