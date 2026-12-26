@@ -104,10 +104,26 @@ class Lively:
             executor = executor_desktop.QueuedExecutor(hybrid)
         self.executor = executor
 
+        # 2026-12-27: real-time fast loop. Game / desktop-GUI directives go through FastLoop.submit()
+        # (local geometry <100ms, semantic planner ~1s) instead of the worker LLM queue (5-9s +
+        # frame-stale drops). Real mode only: the loop needs the engine + the board executor.
+        self.fast_loop = None
+        if not mock:
+            try:
+                import fast_loop as _flmod
+                self.fast_loop = _flmod.FastLoop(self, basalt_url=BASALT_URL)
+                # real directives must actually fire: dry_run off. The loop stays idle until a
+                # directive arrives (submit() wakes it); no background cycles run on an idle desktop.
+                self.fast_loop.config(dry_run=False)
+            except Exception as e:
+                print(f"[lively] fast loop unavailable ({e}); directives fall back to the worker path")
+                self.fast_loop = None
+
         self.orch = Orchestrator(
             self.engine, executor=executor, timeline=self.tl,
             screen_diff_threshold=SCREEN_DIFF_THRESHOLD, heartbeat_interval=HEARTBEAT,
             vision=self.vision, video_stream=self.video_stream,
+            fast_loop=self.fast_loop,
         )
         wire_perception(self.orch, self.perception)
         # feed the screen into the H.264 stream from the capture loop (NVENC on the GPU, cheap on the CPU)

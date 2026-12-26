@@ -108,8 +108,14 @@ class VoiceChat:
         self.energy_last = e
         if e > self.energy_peak:
             self.energy_peak = e
-        if len(self._noise) < 120:   # first ~1.2s of blocks, for the noise floor estimate
-            self._noise.append(e)
+        # 2026-12-27: 滑动窗口持续记录能量（最近 ~4.5s），供运行期自适应门限用。
+        # 固定门限在"房间底噪高/风扇噪音/键盘声"场景会失效：启动时测的底噪低
+        # (gate=45)，运行中持续噪音 peak>gate 时 VAD 反复误触发（实测 25 次/秒），
+        # 伪句转写为空全被丢弃——用户看到"语聊没反应"。滑动 75 分位（非峰值）
+        # 作为运行底噪估计：低分位会被瞬时人声抬高，但 75 分位代表持续背景。
+        self._noise.append(e)
+        if len(self._noise) > 150:
+            self._noise = self._noise[-150:]
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -233,6 +239,8 @@ class VoiceChat:
     def _start_worker(self) -> None:
         try:
             self._ensure_services()
+            # 2026-12-27: 启动期底噪测量线程——先启动测量，再开始拾音（顺序不变）；
+            # 拾音启动后再拉起运行期自适应门限线程（_gate_adapt_loop）。
             asr = _asr_mod.RemoteASR(base="http://127.0.0.1:%d" % ASR_PORT)
             tts = self.tts
             if tts is None:
@@ -270,6 +278,12 @@ class VoiceChat:
             base = float(np.percentile(self._noise, 25)) if self._noise else 1.0
             mic.energy_gate = min(150.0, max(45.0, base * 3.45))   # floor 15->45, cap 80->150 (user: "raise it more, you decide"). Quiet-room gate is now 45 vs speech RMS ~200-400 => >4x margin so normal speech still passes; noisy rooms scale with base*3.45 up to the 150 cap.
             self.energy_gate = mic.energy_gate
+            # 2026-12-27: 运行期自适应门限线程。启动期 1.2s 测量的是"开机瞬间"底噪，
+            # 房间噪音可能随后升高（风扇/键盘/远处说话），固定 gate 会漏放噪音进 VAD。
+            # 每 2s 用滑动窗口 75 分位重估底噪并抬升 gate（只升不降，避免一次安静就把
+            # gate 打回导致噪音风暴复发；上限 150 与启动期一致，下限 45 防死锁）。
+            threading.Thread(target=self._gate_adapt_loop, daemon=True,
+                             name="lively-gate-adapt").start()
             with self._lock:
                 self._asr = asr
                 self.tts = tts
@@ -283,6 +297,29 @@ class VoiceChat:
                 self.error = str(e)
                 self.status = "error"
                 self.active = False
+
+    def _gate_adapt_loop(self) -> None:
+        """2026-12-27: 运行期门限自适应。每 2s 用滑动能量窗口重估底噪（75 分位，
+        排除瞬时人声），若持续底噪抬高了，把 mic.energy_gate 抬到 3.0x 底噪（上限 150）。
+        只升不降：一次安静窗口不代表噪音消失；下次重启或新通话重新标定。
+        """
+        while self.active:
+            time.sleep(2.0)
+            if not self.active:
+                break
+            mic = self._mic
+            with self._lock:
+                win = list(self._noise)
+            if len(win) < 30 or mic is None:
+                continue
+            # 排除最近 1.2s 的块（可能正在说话）：只用窗口中较早的 75 分位作底噪估计
+            early = win[:-60] if len(win) > 60 else win
+            base = float(np.percentile(early, 75)) if early else float(np.percentile(win, 75))
+            want = min(150.0, max(45.0, base * 3.0))
+            with self._lock:
+                if want > mic.energy_gate:
+                    mic.energy_gate = want
+                    self.energy_gate = want
 
     def _on_speech(self, asr, pcm: bytes, sr: int) -> None:
         self.sentences += 1
@@ -324,12 +361,15 @@ class VoiceChat:
                 asr = self._asr
             if asr is None or len(buf) < int(16000 * 0.25) * 2:   # no ASR yet / shorter than ~0.25s: not speech
                 continue
-            self.sentences += 1
+            # 2026-12-27: 计数移到转写成功之后（与 _on_speech 一致）：flush 循环每 0.15s
+            # 转一次，失败/空转写会把 sentences 虚刷（回声残留可刷到几百），之前"语聊在
+            # 疯狂响应"的观感有一半来自这里。
             try:
                 text = (asr.transcribe(self._boost(buf), 16000) or "").strip()
             except Exception:
                 text = ""
             if text:
+                self.sentences += 1
                 with self._lock:
                     self.last_asr = text
                 self.orch.note_voice(text)

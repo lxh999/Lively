@@ -49,6 +49,7 @@ class Orchestrator:
         on_tts_delta: Callable[[str], None] | None = None,  # first text token -> TTS
         exec_max_steps: int = 0,  # 0 = WorkerAgent default (10); for tests
         agent_max_steps: int = 0,  # 0 = WorkerAgent default (10); for tests
+        fast_loop=None,  # optional FastLoop: real-time / game directives go through the fast loop (local geometry <100ms, semantic planner ~1s) instead of the worker LLM queue
     ) -> None:
         # NOTE: use `is not None`, not `timeline or Timeline()` - Timeline implements
         # __len__, so an empty Timeline is falsy and would be silently discarded.
@@ -65,6 +66,11 @@ class Orchestrator:
         self._thread: threading.Thread | None = None
         # keep the vision bridge for audio-video frame anchoring (_frame_anchor reads its frame history)
         self._vision = vision
+        # 2026-12-27: real-time fast-loop channel. Game / desktop-GUI directives go through
+        # FastLoop.submit() (local geometry executes in <100ms; semantic instructions wake the
+        # planner for ~1s) instead of the worker LLM queue (5-9s per turn + frame-stale drops).
+        # The worker path stays for multi-step real work (code / files / commands).
+        self._fast_loop = fast_loop
         # task mode state (the user's "go play TFT" scenario): the coord brain only thinks while a task is active; the chat brains tell the user what's happening.
         self._task_name = ""          # e.g. "云顶之弈" (empty = no task mode)
         self._task_active = False
@@ -114,6 +120,19 @@ class Orchestrator:
         advice = str(thought.get("advice") or "").strip()
         if not advice:
             return
+        # 2026-12-27: coord advice for real-time / game work goes through the fast loop, not the
+        # worker LLM queue. The coord brain's advice is a short action directive ("click the blue
+        # start button", "buy the Jinx"); the worker path turns it into a 5-9s turn with frame-stale
+        # drops. The fast loop executes it in <100ms (local) or ~1s (planner). Multi-step real work
+        # ("agent: ..." advice, code/files) stays on the worker path.
+        if self._fast_loop is not None and not advice.lower().startswith("agent:"):
+            res = self._fast_loop.submit(advice)
+            if res.get("ok") and res.get("mode") in ("local", "vlm-async"):
+                self._tl.append("note", {
+                    "why": f"fastloop(coord): {res.get('mode')} {advice[:80]}",
+                    "worker": "fastloop",
+                })
+                return
         from trigger import Priority, Trigger as _Trigger
         slot = self._router.free_worker()
         if slot is None:
@@ -276,13 +295,32 @@ class Orchestrator:
         if ev is None:
             return
 
+        text = str(ev.data.get("text", "") or "")
+
+        # 2026-12-27: real-time directives go through the fast loop FIRST, before the merged-action
+        # path. A desktop-GUI directive (open/click/key/type/...) answered by the worker path takes
+        # 5-9s (44k-token context + video stream + frame-stale drops); the fast loop executes local
+        # geometry commands in <100ms and semantic ones via the planner in ~1s. Real-work intents
+        # (write code / files / commands) and task intents stay on their original paths.
+        if (self._fast_loop is not None
+                and not _has_task_intent(text) and not _has_stop_task_intent(text)
+                and not _has_agent_intent(text)
+                and (_has_execution_intent(text) or _has_tft_driver_intent(text))):
+            res = self._fast_loop.submit(text)
+            if res.get("ok"):
+                self._tl.append("note", {
+                    "why": f"fastloop: {res.get('mode')} {text[:80]} -> {res.get('cmd_to_action_ms', res.get('note', ''))}",
+                    "worker": "fastloop",
+                })
+                return
+            # fast loop unavailable: fall through to the merged-action / worker paths below
+
         # merged-action path: wait briefly for the chat brain's reply, then use its action JSON if present.
         action = self._wait_chat_action(trigger, timeout=6.0)
         if action:
             self._dispatch_action_to_worker(action, ev, trigger)
             return
 
-        text = str(ev.data.get("text", "") or "")
         # 1. task mode takes precedence: "去玩云顶" is a NEW TASK, not a one-off directive
         if _has_task_intent(text):
             self._handle_task_intent(text)
@@ -358,6 +396,24 @@ class Orchestrator:
             self._tl.append("note", {"why": f"task mode activated: {name}"})
         # the coord brain's first turn happens on the next trigger; no need to wake it here (the screen is likely still changing, SCREEN will fire soon)
 
+    def _exec_action(self, action: dict) -> dict:
+        """Run one action through the executor and unwrap the result.
+
+        The executor may be a QueuedExecutor (returns a Future resolved on its background thread) or a
+        plain callable (returns the dict directly). 2026-12-27: fastpath used to treat the QueuedExecutor
+        Future as a dict (`res.get(...)` -> AttributeError), which killed the whole orchestrator loop
+        thread and made the assistant deaf to every later directive. Always unwrap futures here.
+        """
+        res = self._executor(action)
+        if hasattr(res, "result"):
+            try:
+                res = res.result(timeout=30)
+            except Exception as e:
+                res = {"ok": False, "why": f"executor error: {e}"}
+        if not isinstance(res, dict):
+            res = {"ok": False, "why": f"executor returned {type(res).__name__}"}
+        return res
+
     def _try_fastpath(self, trigger: Trigger) -> bool:
         """Handle common commands by rule, with zero model calls.
 
@@ -387,7 +443,7 @@ class Orchestrator:
                     continue
                 action = {"action": sub["action"], "args": sub.get("args", {}), "why": sub.get("why", "")}
                 self._tl.append("action", {"do": action["action"], "args": action["args"], "why": action["why"], "fastpath": True, "model_ms": int((time.monotonic() - t0) * 1000)})
-                res = self._executor(action)
+                res = self._exec_action(action)
                 t1 = time.monotonic()
                 self._tl.append("action_result", {"ok": res.get("ok", False), "why": res.get("why", ""), "action": action["action"], "fastpath": True, "since_trigger_ms": int((t1 - t0) * 1000), "model_ms": 0, "exec_ms": int((t1 - t0) * 1000)})
                 if res.get("ok"):
@@ -399,7 +455,7 @@ class Orchestrator:
         if plan["kind"] == "action":
             action = {"action": plan["action"], "args": plan.get("args", {}), "why": plan.get("why", "")}
             self._tl.append("action", {"do": action["action"], "args": action["args"], "why": action["why"], "fastpath": True, "model_ms": int((t0 - trigger.t) * 1000)})
-            res = self._executor(action)
+            res = self._exec_action(action)
             t1 = time.monotonic()
             self._tl.append("action_result", {"ok": res.get("ok", False), "why": res.get("why", ""), "action": action["action"], "fastpath": True, "since_trigger_ms": int((t1 - trigger.t) * 1000), "model_ms": 0, "exec_ms": int((t1 - t0) * 1000)})
             # honest reply: only claim success when the launch actually succeeded
@@ -413,21 +469,26 @@ class Orchestrator:
 
     def _loop(self) -> None:
         while self._running:
-            trigger = self._te.poll()
-            if trigger is not None:
-                if trigger.priority == Priority.USER and self._try_fastpath(trigger):
+            try:
+                trigger = self._te.poll()
+                if trigger is not None:
+                    if trigger.priority == Priority.USER and self._try_fastpath(trigger):
+                        self._te.mark_consumed(trigger)
+                        time.sleep(self._poll)
+                        continue
+                    if trigger.priority == Priority.USER:
+                        # rotate the two chat brains per utterance: a long speech split by VAD endpointing lands half on one brain and half on the other (the user's rule). A busy brain is skipped so the utterance is never dropped.
+                        target = self._router.next_chat()
+                        trigger.branch = target
+                        self._router.mark_chat_used(target)
+                    self._router.dispatch(trigger)
                     self._te.mark_consumed(trigger)
-                    time.sleep(self._poll)
-                    continue
-                if trigger.priority == Priority.USER:
-                    # rotate the two chat brains per utterance: a long speech split by VAD endpointing lands half on one brain and half on the other (the user's rule). A busy brain is skipped so the utterance is never dropped.
-                    target = self._router.next_chat()
-                    trigger.branch = target
-                    self._router.mark_chat_used(target)
-                self._router.dispatch(trigger)
-                self._te.mark_consumed(trigger)
-                if trigger.priority == Priority.USER:
-                    self._dispatch_user_action(trigger)
+                    if trigger.priority == Priority.USER:
+                        self._dispatch_user_action(trigger)
+            except Exception:
+                # 2026-12-27: a single bad trigger (e.g. fastpath executor future misuse) must never
+                # kill the loop thread — the whole assistant would go deaf to every later directive.
+                pass
             time.sleep(self._poll)
 
     # -- accessors -------------------------------------------------------------

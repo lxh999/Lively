@@ -201,6 +201,11 @@ class FastLoop:
         # 固化后的指令 = 下一轮起恢复 0.1s 级命中。历史有界（KEEP 轮），旧指令淘汰。
         self._hist: list = []                      # 已固化历史轮（user/assistant 交替）
         self._hist_max = 8
+        # 2026-12-27: idle auto-stop. _last_activity is bumped on every external instruction and
+        # scene wake; the _run loop stops itself after IDLE_STOP_S of inactivity so an idle desktop
+        # does not burn engine cycles. submit()/start() restart it on demand.
+        self._last_activity = time.monotonic()
+        self.IDLE_STOP_S = 10.0
 
     # ---- public control ----
     def start(self, **kw) -> dict:
@@ -296,6 +301,7 @@ class FastLoop:
         with self._lock:
             self.plan_epoch += 1
             ep = self.plan_epoch
+            self._last_activity = time.monotonic()   # idle auto-stop: a new instruction resets the idle clock
         self.wake.set()  # wake planner immediately (never let it sleep through new input)
 
         acts = parse_local_command(text)
@@ -327,6 +333,16 @@ class FastLoop:
             # 下一轮决策即可带上这条指令（约 0.8s），不触发全量重读（5.7s+）。
             self._inject_text = str(text)[:300]
             self._inject_epoch = ep
+        # 2026-12-27: a semantic directive must actually reach the planner. The planner thread
+        # (_run) only exists while the loop is started; when the loop is idle (no continuous
+        # game session running) wake it for ONE decision pass so the directive is not stranded.
+        # start() is idempotent (returns already=True when running) and the loop exits on its own
+        # after the interval budget, so this does not leave a permanent background thread.
+        if not self.running:
+            try:
+                self.start()
+            except Exception:
+                pass
         return {"ok": True, "mode": "vlm-async", "note": "planner woken; watch semantic_ms"}
 
     def estop(self) -> dict:
@@ -352,6 +368,7 @@ class FastLoop:
                         # Big whole-screen jump (scene/dialog switch) -> re-plan early
                         if float(diff) >= 0.35:
                             self.scene_wakeups += 1
+                            self._last_activity = time.monotonic()   # a scene jump is activity too
                             self.wake.set()
                         last_ts = now
                 now_m = time.monotonic()
@@ -461,6 +478,14 @@ class FastLoop:
             spent = (time.monotonic() - t0) * 1000.0
             remain = max(0.0, (target_ms - spent) / 1000.0)
             if self._stop.is_set():
+                break
+            # 2026-12-27: idle auto-stop. The loop is woken on demand by submit() (semantic
+            # directives) and by the reflex monitor (scene jumps). When nothing is pending and no
+            # new instruction has arrived for IDLE_STOP_S, stop the loop so an idle desktop does not
+            # burn engine cycles. A new submit() restarts it (start() is idempotent).
+            with self._lock:
+                pending = bool(self._pending_sem) or bool(self._inject_text)
+            if not pending and (time.monotonic() - self._last_activity) > self.IDLE_STOP_S:
                 break
             # Wake on new external instruction / scene jump instead of sleeping through it
             self.wake.wait(remain)

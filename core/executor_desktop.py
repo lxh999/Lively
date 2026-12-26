@@ -1200,13 +1200,16 @@ class QueuedExecutor:
         name = str(action.get("action") or "").strip().lower()
         args = action.get("args") or {}
         # frame-stale guard on the dispatching thread: a stale command never enters the queue
-        if self._inner.max_frame_age_s > 0:
+        # 2026-12-27: _inner may be a HybridExecutor (no max_frame_age_s) — getattr with a 0
+        # default keeps the guard a no-op for inner executors that do not track frame age.
+        max_age = getattr(self._inner, "max_frame_age_s", 0)
+        if max_age > 0:
             fts = args.get("_frame_ts")
             if fts is not None:
                 age = time.monotonic() - float(fts)
-                if age > self._inner.max_frame_age_s:
+                if age > max_age:
                     fut: "Future" = _CompletedFuture(
-                        {"ok": False, "why": f"命令已过期（帧龄 {age:.1f}s > {self._inner.max_frame_age_s}s），丢弃",
+                        {"ok": False, "why": f"命令已过期（帧龄 {age:.1f}s > {max_age}s），丢弃",
                          "action": name, "stale": True, "frame_age_s": round(age, 2)})
                     return fut
         fut = _PendingFuture()
