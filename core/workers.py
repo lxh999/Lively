@@ -22,6 +22,7 @@ themselves, and the coord brain's thinking is never cancelled by a user utteranc
 """
 
 from __future__ import annotations
+import os
 
 import json
 import re
@@ -407,6 +408,8 @@ class WorkerAgent:
         # itself was attached at session start; this stream is the "what changed since" channel.
         deadline = time.monotonic() + 120.0
         seen = 0                                # pieces of rec["text"] already handed to on_piece
+        push_count = 0                         # frame-budget guard: cap appended frames per live pass
+        push_t0 = time.monotonic()
         last_push_ts = 0.0                     # monotonic ts of the last frame change pushed
         last_push_diff = 0.0                   # diff of the last pushed change (dedup baseline)
         while not handle["done"].is_set():
@@ -427,8 +430,10 @@ class WorkerAgent:
                         _img, diff, ts = got
                         if (diff >= 0.05 and ts > last_push_ts
                                 and (ts - last_push_ts) >= 0.3
-                                and abs(diff - last_push_diff) > 0.02):
+                                and abs(diff - last_push_diff) > 0.02
+                                and push_count < 12 and (time.monotonic() - push_t0) < 25.0):
                             last_push_ts, last_push_diff = ts, diff
+                            push_count += 1
                             self._engine.live_post_frame(
                                 handle, f"[screen] 画面变化 diff={diff:.3f}", ts=time.time())
                 except Exception:
@@ -880,7 +885,7 @@ class ChatBrainWorker:
     # dual-slot design: the front end (fast command stream) compresses its history at a low
     # trigger ratio - 20% of the 512K context (~102K tokens) - so its prompts stay short and
     # its turns quick; the back end (deep reasoning) keeps 50% (~256K).
-    HISTORY_TOKEN_BUDGET = 102_400
+    HISTORY_TOKEN_BUDGET = int(os.environ.get("LIVELY_CHAT_TOKEN_BUDGET", "16384"))  # 2026-12-28: 102K -> 16K, keep chat KV inside VRAM resident
 
     def __init__(self, engine: EngineClient, *, session_id: str = "lively-chat",
                  vision=None, on_text_delta: Callable[[str], None] | None = None) -> None:

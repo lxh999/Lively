@@ -1,0 +1,24 @@
+{
+  "name": "lively-timeline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lively 共享时间轴 + 语聊：DSH 右侧栏时间轴页 + 输入框语聊按钮（代理到 Lively :5003）",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  }
+}

@@ -475,7 +475,17 @@ def _board_write_cmds_locked(cmds: list, timeout: float) -> bool:
             return False
     except Exception:
         return False
-    deadline = time.time() + min(timeout, 5.5)
+    # 2026-12-28 root-cause fix: the old code polled bridge_log for min(timeout, 5.5) seconds
+    # waiting for the board to CONSUME the commands, and returned False on timeout. When the
+    # bridge HTTP service was alive but the board's tft_cmd.txt poll loop lagged (measured:
+    # every click burned the full ~5.7s and returned False), _BOARD_LOCK was held that whole
+    # time, stalling every _exec_lock holder and freezing GET/POST /fastloop for 6s+.
+    # The write already succeeded above, which proves the bridge process is up and serving —
+    # the commands are queued and WILL execute in order, just slowly. So: give a healthy board
+    # a short window (1.5s) to confirm consumption, and on timeout treat write-success as
+    # success instead of stalling callers for the full timeout. A truly dead bridge still
+    # returns False earlier (the /api/algorithm/script/save write itself fails).
+    deadline = time.time() + min(timeout, 1.5)
     while time.time() < deadline:
         time.sleep(0.12)
         try:
@@ -486,10 +496,12 @@ def _board_write_cmds_locked(cmds: list, timeout: float) -> bool:
             _board_avail_cache["t"] = time.time()
             _board_avail_cache["ok"] = True
             return True
-    # timed out waiting for bridge to consume -> bridge probably dead
+    # Write succeeded but consume unconfirmed within the short window: the bridge is alive
+    # (the save call returned success), commands are queued. Report success so callers do not
+    # stall; the board will still execute them in order.
     _board_avail_cache["t"] = time.time()
-    _board_avail_cache["ok"] = False
-    return False
+    _board_avail_cache["ok"] = True
+    return True
 
 
 def _board_send(cmds, timeout=6):
@@ -670,17 +682,68 @@ def _board_send_cmds_once(cmds: list, *, verify: bool, timeout: float) -> bool:
 
 
 def _board_key_available() -> bool:
-    """True when the board bridge actually consumes tft_cmd.txt (cached for 4s)."""
+    """True when the board bridge is ALIVE (cached for 4s).
+
+    2026-12-28 root-cause fix: the old probe wrote a cmd then polled bridge_log for up to
+    `timeout` seconds waiting for the board to CONSUME it. When the bridge HTTP service was
+    alive but the board's tft_cmd.txt poll loop lagged (measured: 13 polls, all failed,
+    ~2.7s), every probe burned the full timeout and returned False — holding _BOARD_LOCK the
+    whole time, which stalled every _exec_lock holder (submit / reflex / _run) and froze
+    GET/POST /fastloop for 6s+. The probe only needs to know the bridge is REACHABLE, not
+    that it consumed the command: a successful /api/algorithm/script/save write already
+    proves the bridge process is up and serving. So: write once, treat write-success as
+    alive, and cap the consume-confirmation wait at a short 0.4s (confirm the bridge is
+    polling, without waiting for full execution)."""
     now = time.time()
     if now - _board_avail_cache["t"] < _BOARD_CHECK_TTL:
         return _board_avail_cache["ok"]
     try:
-        ok = _board_write_cmds([{"type": "wait", "secs": 0.01}], timeout=2.5)
+        ok = _board_probe_alive(timeout=2.5)
     except Exception:
         ok = False
     _board_avail_cache["t"] = time.time()
     _board_avail_cache["ok"] = ok
     return ok
+
+
+def _board_probe_alive(timeout: float = 2.5) -> bool:
+    """Liveness probe: write one tiny cmd; alive = the bridge accepted the write.
+
+    Distinguishes "bridge dead" (write fails / HTTP error -> False) from "bridge alive but
+    consuming slowly" (write succeeds -> True). The short consume-confirmation window only
+    upgrades a write-success to a confident True when the board is keeping up; it never
+    downgrades a successful write back to False, so a lagging board no longer stalls callers.
+    """
+    global _board_seq
+    import json as _json
+    try:
+        before = len(_board_log_lines())
+    except Exception:
+        before = 0
+    cx, cy = _board_cursor()
+    _board_seq = int(time.time() * 1000) % 10**9
+    doc = {"seq": _board_seq, "cmds": [{"type": "wait", "secs": 0.01}], "cursor": [cx, cy]}
+    try:
+        j = _board_http("/api/algorithm/script/save",
+                        {"filename": _BOARD_CMD_FILE,
+                         "content": _json.dumps(doc, separators=(",", ":"))},
+                        timeout=timeout)
+    except Exception:
+        return False
+    if not j.get("success"):
+        return False
+    # Write accepted -> bridge is alive. Give the board a short window to confirm it is
+    # polling (keeps the old "actually consumes" semantics when the board is healthy), but
+    # a slow-but-alive board still counts as available instead of stalling for the full timeout.
+    deadline = time.time() + 0.4
+    while time.time() < deadline:
+        time.sleep(0.1)
+        try:
+            if len(_board_log_lines()) >= before + 1:
+                return True
+        except Exception:
+            pass
+    return True   # write succeeded; bridge alive even if consume lagged
 
 
 def _key(args: dict) -> dict:

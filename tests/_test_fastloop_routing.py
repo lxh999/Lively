@@ -83,6 +83,25 @@ def main() -> None:
     finally:
         orch2.stop()
 
+    # 5. coord_standby=True：任务激活不打开触发门，coord 建议不执行（也不进快环）
+    tl3 = Timeline()
+    engine3 = MockEngine(responder=lambda m, s: ("thought", ""))
+    fl3 = FakeFastLoop()
+    orch3 = Orchestrator(engine3, executor=executor, timeline=tl3,
+                         heartbeat_interval=999, fast_loop=fl3, coord_standby=True)
+    orch3.start()
+    try:
+        orch3.set_task_active(True, name="云顶之弈")
+        assert orch3.is_task_active() is True, "task_state 记账仍应保留"
+        assert orch3._te.task_active is False, "standby 下触发器任务门必须保持关闭"
+        orch3._on_thought({"advice": "点击右下角蓝色开始按钮"}, None)
+        time.sleep(0.2)
+        assert not fl3.calls, "standby 下 coord 建议不得进快环"
+        # 非 standby 的控制组应保持原行为（上面步骤4已验证）
+        print("  coord_standby -> 不触发 coord / 不执行建议: OK")
+    finally:
+        orch3.stop()
+
     print("ALL FASTLOOP ROUTING TESTS PASSED")
 
 

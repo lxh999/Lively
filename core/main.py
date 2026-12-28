@@ -124,6 +124,7 @@ class Lively:
             screen_diff_threshold=SCREEN_DIFF_THRESHOLD, heartbeat_interval=HEARTBEAT,
             vision=self.vision, video_stream=self.video_stream,
             fast_loop=self.fast_loop,
+            coord_standby=(os.environ.get("LIVELY_COORD_STANDBY", "1") != "0"),
         )
         wire_perception(self.orch, self.perception)
         # feed the screen into the H.264 stream from the capture loop (NVENC on the GPU, cheap on the CPU)

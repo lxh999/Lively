@@ -30,6 +30,17 @@ MAX_CONTEXT_TOKENS = int(os.environ.get("LIVELY_MAX_CONTEXT", "262144"))
 COMPACT_AT = float(os.environ.get("LIVELY_COMPACT_AT", "0.70"))
 
 
+def _session_headers(session: str | None = None, extra: dict | None = None) -> dict:
+    h = {"Content-Type": "application/json"}
+    if session:
+        h["x-session-id"] = str(session)
+        h["x-session-conversations"] = "1"
+    if extra:
+        h.update(extra)
+    return h
+
+
+
 def estimate_tokens(messages: list[dict]) -> int:
     """Conservative token estimate for chat messages (CJK ~1 token per char? use 2 chars/token)."""
     total = 0
@@ -48,7 +59,7 @@ def estimate_tokens(messages: list[dict]) -> int:
     return total
 
 
-def compact_messages(messages: list[dict], *, max_tokens: int, ratio: float = COMPACT_AT) -> tuple[list[dict], dict | None]:
+def compact_messages(messages: list[dict], *, max_tokens: int, ratio: float = COMPACT_AT, cap_tokens: int | None = None) -> tuple[list[dict], dict | None]:
     """Compact `messages` when they exceed `ratio` of max_tokens.
 
     Keeps every system message and the newest user/assistant turn; older history is
@@ -56,7 +67,7 @@ def compact_messages(messages: list[dict], *, max_tokens: int, ratio: float = CO
     when no compaction was needed.
     """
     est = estimate_tokens(messages)
-    limit = int(max_tokens * ratio)
+    limit = int(min(max_tokens, cap_tokens) * ratio) if cap_tokens else int(max_tokens * ratio)
     if est <= limit:
         return messages, None
     system = [m for m in messages if m.get("role") == "system"]
@@ -170,7 +181,7 @@ class BasaltEngine(EngineClient):
         req = urllib.request.Request(
             f"{self._base}/v1/live/start",
             data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=_session_headers(session),
         )
         key = session or f"__live_{int(time.monotonic() * 1000)}__"
         handle = {"cancelled": False}
@@ -340,7 +351,7 @@ class BasaltEngine(EngineClient):
         req = urllib.request.Request(
             f"{self._base}/v1/chat/completions",
             data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=_session_headers(session),
         )
         t0 = time.monotonic()
         key = session or "__stream__"

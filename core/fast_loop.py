@@ -19,25 +19,25 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import statistics
 import threading
 import time
 import urllib.request
 
-SYSTEM = (
-    "你是通用桌面实时操作小脑，适用于任意软件和任意游戏。只看当前屏幕截图与用户目标，立刻给出接下来的一小组键鼠动作，"
-    "不要思考、不要解释，只输出 JSON 数组。坐标 x,y 用 0~1 小数表示相对屏幕宽高的比例。"
-    "支持动作："
-    '{"action":"click","x":0.5,"y":0.9}（可选 button:"right"）、'
-    '{"action":"move","x":0.5,"y":0.5}、'
-    '{"action":"click_here","count":3,"interval":0.04}（原地连续点击）、'
-    '{"action":"key","keys":"d"}（支持组合如 ctrl+c）、'
-    '{"action":"type","text":"hello"}、'
-    '{"action":"drag","x1":0.2,"y1":0.5,"x2":0.7,"y2":0.5}、'
-    '{"action":"repeat","count":5,"interval":0.05,"cmds":[{"action":"click","x":0.3,"y":0.8}]}（动作块重放，适合连续点击或固定连招）。'
-    "要减少停顿：不要把 pause 当主要输出；没有明确需要做的操作或把握不足时输出 []。"
-)
+class _StalePlan(Exception):
+    """In-flight VLM result superseded by a newer instruction/goal or stop."""
 
+
+SYSTEM = (
+    "你是实时视觉操作快环。只看当前这张屏幕截图和目标，立刻输出下一步键鼠动作。"
+    "只输出动作码一行，禁止解释、禁止markdown、禁止思考。最多给 2 个连续动作，用英文分号 ; 分隔。"
+    "动作码（坐标 x,y 为 0~1 小数，最多 2 位小数）："
+    "C x y = 左键点击；R x y = 右键点击；M x y = 仅移动鼠标（不点击）；"
+    "K 键名 = 按键（如 e / d / f / enter / esc / space / tab，可写 ctrl+s）；"
+    "T x1 y1 x2 y2 = 从(x1,y1)拖到(x2,y2)；N = 本步无需操作。"
+    "若屏幕上出现符合目标的确认/确定/开始按钮或明确指令目标，优先执行对应点击或按键。"
+)
 
 # ---- Universal local geometric command parser (zero game-specific logic) ----
 # Any software/game understands "click center / click bottom-right / press enter".
@@ -153,20 +153,26 @@ def parse_local_command(text: str):
 class FastLoop:
     def __init__(self, app, *, basalt_url: str = "http://127.0.0.1:8080") -> None:
         self._app = app
-        self._url = basalt_url.rstrip("/")
+        self._url = (os.environ.get("LIVELY_FASTLOOP_URL") or basalt_url).rstrip("/")
         self._model = ""
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self.cfg = {
             "goal": "",
-            "interval_ms": 300,      # 目标周期（含思考/执行），不是额外 sleep
+            "policy": "",            # 慢脑下发的短策略卡（进 system，稳定前缀）
+            "goal_locked": False,    # True 时 submit 不覆盖持久 goal，插话作为尾部临时指令
+            "keep_alive": False,     # True 时不因空闲自动停循环（游戏对局常驻模式）
+            "scope": "*",            # 反射规则作用域标签
+            "interval_ms": 150,      # 目标周期（含思考/执行），不是额外 sleep
             "think": False,          # 关思考是 <500ms 的前提
-            "dry_run": True,         # 默认干跑（只计时点击不下发），安全
-            "max_tokens": 256,
-            "image_max_side": 960,  # 960~1280 配 IMG-first 前缀复用 TTFT 约 105~120ms
-            "max_actions": 8,
-            "temperature": 0.2,
+            "dry_run": True,         # 默认干跑（只计时点击不下发），安全；生产 main.py 传 False
+            "max_tokens": 48,        # 短码输出只需几个~十几个 token
+            "image_max_side": 640,   # 实测 640 中位 ~474ms、512 中位 ~440ms，兼顾文字可读与 prefill 延迟
+            "max_actions": 3,
+            "temperature": 0.1,
+            "basalt_url": self._url,   # 快环专用引擎地址（可指向独立小 VLM 实例 :8081），运行时经 config 修改即生效
+            "model": "",               # 指定模型 id；留空则向该引擎 /v1/models 自动解析
         }
         self.running = False
         self.cycles = 0
@@ -186,33 +192,42 @@ class FastLoop:
         self.reflex_interval_ms: list[float] = []
         self.scene_wakeups = 0
         self._thread_reflex: threading.Thread | None = None
-        # 2026-12-27 插话延迟优化：
-        # ① 固定帧锚——planner 的「历史消息」里永远用同一张 JPEG（画面变化只体现在末尾文本），
-        #    历史前缀逐字节稳定 → 引擎 prompt cache 跨轮全命中，插话不再触发全量重读。
-        #    实测：新指令插进历史中间 = 5.7s；只追加末尾（历史固定）= 0.87s。
-        # ② 指令只追加在末尾，不插进历史中间。
-        self._anchor_jpg: bytes | None = None      # 固定帧锚字节
-        self._anchor_b64: str | None = None        # 对应 base64（避免每轮重编码）
-        self._inject_text: str = ""                # 外部最新指令（待固化进历史）
-        self._inject_epoch: int = 0                # 该指令对应的 plan_epoch（注入后清一次）
-        # 2026-12-27 插话延迟优化（第二轮重构）：
-        # 注入指令「消费即固化」：模型响应过的指令变成历史 user/assistant 轮，之后逐轮
-        # 不再变化 → 前缀缓存全命中。实测：逐轮变化的末尾文本 = 每轮全量重读（1.0s+）；
-        # 固化后的指令 = 下一轮起恢复 0.1s 级命中。历史有界（KEEP 轮），旧指令淘汰。
-        self._hist: list = []                      # 已固化历史轮（user/assistant 交替）
-        self._hist_max = 8
-        # 2026-12-27: idle auto-stop. _last_activity is bumped on every external instruction and
-        # scene wake; the _run loop stops itself after IDLE_STOP_S of inactivity so an idle desktop
-        # does not burn engine cycles. submit()/start() restart it on demand.
+        # 2026-12-28 极速闭环重构：删掉 anchor_b64 固定假锚图和多图 _hist。
+        # 旧方案每轮发 9 张相同旧图且从不看新屏幕（蒙眼开车）。现在每轮只发 1 张当前真新图，
+        # 布局为 system(稳定目标/策略前缀) -> user[新图 + 尾部可变短文本]，缓存命中 system 前缀。
+        self._inject_text: str = ""                # 外部最新指令（尾部临时指令，不覆盖 goal_locked 目标）
+        self._directive_rounds: int = 0            # 临时指令在尾部保留的轮数（消费后淡出）
+        self._exec_lock = threading.RLock()         # 唯一动作仲裁锁：本地指令/反射/VLM 串行落鼠标
+        self._resp_lock = threading.Lock()
+        self._cur_resp = None                      # 在途 VLM HTTP 响应，供新指令/急停立即取消
+        self.last_ttft_ms: float | None = None
         self._last_activity = time.monotonic()
         self.IDLE_STOP_S = 10.0
+        # 2026-12-28 click-cooldown: on a static screen the VLM alternates C/N (click, wait,
+        # click, wait...) every ~400ms, so a button that takes >400ms to react (e.g. TFT
+        # "开始游戏" -> matching/loading) gets clicked repeatedly and looks like a double-click.
+        # Remember the last click position + time; skip a repeat click at (nearly) the same
+        # spot inside the cooldown window. A real scene change makes the model emit a different
+        # action anyway, so this only suppresses true same-spot spam.
+        self._last_click: tuple[float, float, float] | None = None   # (x, y, mono_time)
+        self.CLICK_COOLDOWN_S = 1.2          # min seconds between two same-spot clicks
+        self.CLICK_SAME_SPOT = 0.03          # |dx|,|dy| within this = "same button"
+        self.clicks_suppressed = 0
+        try:
+            from reflex import ReflexEngine
+            self.roi_reflex = ReflexEngine()
+        except Exception:
+            self.roi_reflex = None
+        self.roi_reflex_hits: list[dict] = []
+
 
     # ---- public control ----
     def start(self, **kw) -> dict:
         self._apply_cfg(kw)
         with self._lock:
             if self.running:
-                return {"ok": True, "already": True, "status": self.status()}
+                # Already running: just update config and return immediately
+                return {"ok": True, "already": True, "status": self._status_under_lock()}
             self._stop.clear()
             self.running = True
             self.cycles = 0
@@ -231,7 +246,24 @@ class FastLoop:
         self._stop.set()
         with self._lock:
             self.running = False
+        self._abort_inflight()
         return {"ok": True, "status": self.status()}
+
+    def _abort_inflight(self) -> None:
+        """Close and socket-shutdown the in-flight VLM stream so a new instruction never waits on it."""
+        with self._resp_lock:
+            r = self._cur_resp
+            self._cur_resp = None
+        if r is not None:
+            try:
+                sock = r.fp.raw._sock
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                r.close()
+            except Exception:
+                pass
 
     def config(self, **kw) -> dict:
         self._apply_cfg(kw)
@@ -242,9 +274,16 @@ class FastLoop:
             for k in self.cfg:
                 if k in kw and kw[k] is not None:
                     self.cfg[k] = kw[k]
+            new_url = str(self.cfg.get("basalt_url") or self._url).rstrip("/")
+            if new_url != self._url or ("model" in kw and kw["model"] is not None):
+                self._url = new_url
+                self._model = ""       # 引擎或模型变更后清掉旧模型缓存，下一轮重新解析
+            self.cfg["basalt_url"] = self._url
             self.cfg["interval_ms"] = max(50, int(self.cfg["interval_ms"]))
             self.cfg["max_actions"] = max(1, min(12, int(self.cfg["max_actions"])))
             self.cfg["max_tokens"] = max(16, min(512, int(self.cfg["max_tokens"])))
+            if self.roi_reflex is not None:
+                self.roi_reflex.set_scope(self.cfg.get("scope") or "*")
 
     def _status_under_lock(self) -> dict:
         totals = [h["total_ms"] for h in self.hist]
@@ -254,7 +293,12 @@ class FastLoop:
         return {
             "running": self.running,
             "dry_run": self.cfg["dry_run"],
+            "keep_alive": self.cfg.get("keep_alive", False),
+            "image_max_side": self.cfg["image_max_side"],
+            "max_tokens": self.cfg["max_tokens"],
             "think": self.cfg["think"],
+            "basalt_url": self._url,
+            "model": self._model or self.cfg.get("model") or "",
             "goal": self.cfg["goal"][:80],
             "interval_ms": self.cfg["interval_ms"],
             "cycles": self.cycles,
@@ -269,6 +313,10 @@ class FastLoop:
             "local_cmd_ms": self._summ(self.fast_hist),
             "semantic_ms": self._summ(self.semantic_hist),
             "dropped_stale": self.dropped_stale,
+            "clicks_suppressed": self.clicks_suppressed,
+            "click_cooldown_s": self.CLICK_COOLDOWN_S,
+            "roi_reflex": (self.roi_reflex.status() if self.roi_reflex is not None else {"count": 0}),
+            "roi_reflex_recent": self.roi_reflex_hits[-5:],
             "reflex": {
                 "ticks": self.reflex_ticks,
                 "mean_tick_ms": round(statistics.mean(self.reflex_interval_ms), 1) if self.reflex_interval_ms else 0.0,
@@ -293,28 +341,35 @@ class FastLoop:
 
     # ---- local fast path + external instruction entry ----
     def submit(self, text: str) -> dict:
-        """External (voice/DSH/user) instruction arrives. Local geometric commands execute
-        immediately (target <100ms). Semantic commands wake the VLM planner and return
-        immediately; their end-to-end latency lands in semantic_hist when executed."""
+        """External instruction: local geometric commands execute immediately (<30ms dispatch).
+        Semantic commands become a tail directive (or new goal if goal not locked), cancel any
+        stale in-flight VLM request immediately, and wake the planner. Never blocks on the VLM."""
         import executor_desktop as _ed
+        text = str(text or "").strip()
+        if not text:
+            return {"ok": False, "why": "empty text"}
         t0 = time.monotonic()
         with self._lock:
             self.plan_epoch += 1
             ep = self.plan_epoch
-            self._last_activity = time.monotonic()   # idle auto-stop: a new instruction resets the idle clock
-        self.wake.set()  # wake planner immediately (never let it sleep through new input)
+            self._last_activity = time.monotonic()
+        self._abort_inflight()
+        self.wake.set()
 
         acts = parse_local_command(text)
         if acts:
-            with self._lock:
-                dry = bool(self.cfg["dry_run"])
-            exec_ms = 0.0
-            ok = True
-            if not dry:
-                te = time.monotonic()
-                bb = _ed.board_batch(acts, verify=False)
-                exec_ms = (time.monotonic() - te) * 1000.0
-                ok = bool(bb.get("ok"))
+            with self._exec_lock:
+                with self._lock:
+                    if self.plan_epoch != ep:
+                        return {"ok": False, "mode": "stale_skipped", "cmd_to_action_ms": round((time.monotonic() - t0) * 1000.0, 1)}
+                    dry = bool(self.cfg["dry_run"])
+                exec_ms = 0.0
+                ok = True
+                if not dry:
+                    te = time.monotonic()
+                    bb = _ed.board_batch(acts, verify=False)
+                    exec_ms = (time.monotonic() - te) * 1000.0
+                    ok = bool(bb.get("ok"))
             dt = (time.monotonic() - t0) * 1000.0
             with self._lock:
                 self.fast_hist.append(dt)
@@ -323,35 +378,94 @@ class FastLoop:
                 self.last_actions = [{"action": a["action"], **(a.get("args") or {})} for a in acts[:3]]
             return {"ok": ok, "mode": "local", "cmd_to_action_ms": round(dt, 1),
                     "board_ms": round(exec_ms, 1), "dry_run": dry, "actions": acts}
-        # Semantic path: hand over to planner with new goal, non-blocking
+
         with self._lock:
-            self.cfg["goal"] = str(text)[:300]
+            locked = bool(self.cfg.get("goal_locked"))
+            if not locked:
+                self.cfg["goal"] = text[:300]
+            self._inject_text = text[:200]
+            self._directive_rounds = 2   # 在尾部展示约 2 轮后淡出，持久目标仍在 system
             self._pending_sem.append((time.time(), ep))
             self._pending_sem = self._pending_sem[-8:]
-            # 2026-12-27 插话延迟优化：指令同时作为「末尾注入文本」交给 planner。
-            # 固定锚布局下，只有末尾文本逐轮变化 → 历史前缀逐字节稳定 → 缓存全命中，
-            # 下一轮决策即可带上这条指令（约 0.8s），不触发全量重读（5.7s+）。
-            self._inject_text = str(text)[:300]
-            self._inject_epoch = ep
-        # 2026-12-27: a semantic directive must actually reach the planner. The planner thread
-        # (_run) only exists while the loop is started; when the loop is idle (no continuous
-        # game session running) wake it for ONE decision pass so the directive is not stranded.
-        # start() is idempotent (returns already=True when running) and the loop exits on its own
-        # after the interval budget, so this does not leave a permanent background thread.
         if not self.running:
             try:
                 self.start()
             except Exception:
                 pass
-        return {"ok": True, "mode": "vlm-async", "note": "planner woken; watch semantic_ms"}
+        return {"ok": True, "mode": "vlm-async", "note": "planner woken; stale VLM cancelled", "epoch": ep}
 
     def estop(self) -> dict:
         """Immediate soft stop: invalidate any in-flight VLM plan so it never reaches the board."""
         with self._lock:
             self.plan_epoch += 1
             self._pending_sem.clear()
+            self._inject_text = ""
+        self._abort_inflight()
         self.wake.set()
         return {"ok": True, "plan_epoch": self.plan_epoch}
+
+    # ---- L0 ROI visual reflex rules (generic, zero LLM) ----
+    def _cur_frame(self):
+        perc = getattr(self._app, "perception", None)
+        ring = perc.ring() if perc is not None and hasattr(perc, "ring") else []
+        return ring[-1][0] if ring else None
+
+    def reflex_add(self, rule: dict) -> dict:
+        if self.roi_reflex is None:
+            return {"ok": False, "why": "reflex engine unavailable"}
+        r = self.roi_reflex.add_rule(rule, frame=self._cur_frame())
+        if r.get("ok") and self.cfg.get("keep_alive") and not self.running:
+            self.start()
+        return r
+
+    def reflex_set(self, rules: list, scope: str | None = None, replace: bool = True) -> dict:
+        if self.roi_reflex is None:
+            return {"ok": False, "why": "reflex engine unavailable"}
+        r = self.roi_reflex.set_rules(rules, frame=self._cur_frame(), replace=replace, scope=scope)
+        if rules and self.cfg.get("keep_alive") and not self.running:
+            self.start()
+        return r
+
+    def _run_roi_reflex_once(self) -> None:
+        """One L0 tick (~50ms cadence from _reflex_run). Executes at most one matched rule via the
+        single-hand _exec_lock; never cancels user goals, never double-fires a still-visible popup."""
+        if self.roi_reflex is None:
+            return
+        t_tick = time.monotonic()
+        ring = []
+        perc = getattr(self._app, "perception", None)
+        if perc is not None and hasattr(perc, "ring"):
+            try:
+                ring = perc.ring()
+            except Exception:
+                ring = []
+        if not ring:
+            return
+        frame = ring[-1][0]
+        hits = self.roi_reflex.check_frame(frame, now_mono=t_tick)
+        if not hits:
+            return
+        h = hits[0]
+        with self._exec_lock:
+            with self._lock:
+                dry = bool(self.cfg["dry_run"])
+                if self._stop.is_set():
+                    return
+            import executor_desktop as _ed
+            ok = True
+            if not dry:
+                bb = _ed.board_batch(h["actions"], verify=False)
+                ok = bool(bb.get("ok"))
+        dt = (time.monotonic() - t_tick) * 1000.0
+        with self._lock:
+            self.roi_reflex_hits.append({
+                "t": round(time.time(), 3), "rule": h["rule"], "diff": h["diff"],
+                "dispatch_ms": round(dt, 1), "ok": ok, "dry_run": dry,
+            })
+            if len(self.roi_reflex_hits) > 100:
+                self.roi_reflex_hits = self.roi_reflex_hits[-100:]
+            self._last_activity = time.monotonic()
+            self.last_actions = [{"action": a["action"], **(a.get("args") or {})} for a in h["actions"][:3]]
 
     def _reflex_run(self) -> None:
         """Local scene reflex monitor (~50ms tick). Reads perception's existing ring buffer
@@ -381,6 +495,10 @@ class FastLoop:
                 self.reflex_ticks += 1
             except Exception:
                 pass
+            try:
+                self._run_roi_reflex_once()
+            except Exception:
+                pass
             self._stop.wait(0.05)
 
     # ---- loop body (async VLM planner) ----
@@ -393,102 +511,116 @@ class FastLoop:
             t0 = time.monotonic()
             self.wake.clear()
             with self._lock:
-                self._cur_ep = self.plan_epoch
+                cfg = dict(self.cfg)
+                ep = self.plan_epoch
+                self._cur_ep = ep
+                inject = self._inject_text
+                keep_inject = self._directive_rounds > 0
+                if self._directive_rounds > 0:
+                    self._directive_rounds -= 1
+            inject_use = inject if (inject and keep_inject) else ""
+            stale = False
+            decision_ms = 0.0
+            ttft_ms = None
+            norm: list = []
+            raw_txt = ""
+            exec_ms = 0.0
             try:
-                with self._lock:
-                    cfg = dict(self.cfg)
-                decision_ms = 0.0
-                ttft_ms = None
-                total_ms = 0.0
-                parse_ok = False
-                raw_txt = ""
-                with self._lock:
-                    inject = self._inject_text
-                actions, _dec_ms_unused, ttft_ms, raw_txt = self._decide(model, cfg, last_desc, inject)
-                parse_ok = bool(actions)
-                t_dec = time.monotonic()
-                # 注入的指令已被本轮消费：响应固化进历史（之后逐轮稳定 → 缓存全命中），
-                # 并清一次待注入文本（goal 仍是它的持久载体，供后续轮参考）。
-                with self._lock:
-                    if inject:
-                        self._hist.append((
-                            f"用户最新指令: {inject}。",
-                            (raw_txt or "[]")[:300],
-                        ))
-                        if len(self._hist) > self._hist_max:
-                            self._hist = self._hist[-self._hist_max:]
-                    self._inject_text = ""
-
+                actions, _u, ttft_ms, raw_txt = self._decide(model, cfg, last_desc, inject_use, ep=ep)
+                decision_ms = (time.monotonic() - t0) * 1000.0
                 norm = self._normalize(actions or [], cfg["max_actions"])
-                # 2026-12-27: 不再因「插话」丢弃当前计划。
-                # 固定锚布局下，本轮请求的前缀（system+锚图+assistant）与插话无关，
-                # 当前计划本身就是对屏幕的正确反应，执行它；新指令由下一轮 planner 消费
-                # （_run 循环读 plan_epoch 组装 tail_text）。这样插话延迟 = 下一轮决策延迟
-                # （约 0.8s），而不是「作废当前 + 重排队 + 重决策」（约 2s+）。
-                exec_ms = 0.0
-                exec_ok = True
-                if norm and not cfg["dry_run"]:
-                    try:
-                        bb = _ed.board_batch(norm, verify=False)
-                        exec_ok = bool(bb.get("ok"))
-                    except Exception as e:
-                        exec_ok = False
-                        self._note_err(f"board: {type(e).__name__}: {e}")
-                t_exec = time.monotonic()
-
-                total_ms = (t_exec - t0) * 1000.0
-                decision_ms = (t_dec - t0) * 1000.0
-                exec_ms = (t_exec - t_dec) * 1000.0
-                brief = self._brief(norm)
-                last_desc = brief or last_desc
+            except _StalePlan:
+                stale = True
+            except Exception as e:
                 with self._lock:
-                    # Any semantic task at or before this executed epoch is now covered by
-                    # the latest goal and has received its VLM action pass -> settle it.
+                    cur_ep = self.plan_epoch
+                if self._stop.is_set() or cur_ep != ep:
+                    stale = True
+                else:
+                    self._note_err(f"{type(e).__name__}: {e}")
+                    stale = True
+
+            exec_ok = True
+            suppressed = False
+            if not stale and not self._stop.is_set():
+                with self._exec_lock:
+                    with self._lock:
+                        still_fresh = (self.plan_epoch == ep) and not self._stop.is_set()
+                    if not still_fresh:
+                        stale = True
+                    elif norm and not cfg["dry_run"]:
+                        # 2026-12-28 click-cooldown: skip a same-spot repeat click inside the
+                        # cooldown window (static-screen C/N spam looks like a double-click).
+                        if self._should_suppress_click(norm):
+                            suppressed = True
+                            with self._lock:
+                                self.clicks_suppressed += 1
+                        else:
+                            te = time.monotonic()
+                            try:
+                                bb = _ed.board_batch(norm, verify=False)
+                                exec_ok = bool(bb.get("ok"))
+                            except Exception as e:
+                                exec_ok = False
+                                self._note_err(f"board: {type(e).__name__}: {e}")
+                            exec_ms = (time.monotonic() - te) * 1000.0
+                            self._record_click(norm)
+
+            t_exec = time.monotonic()
+            with self._lock:
+                if stale:
+                    self.dropped_stale += 1
+                    if inject_use and self._inject_text == inject:
+                        self._inject_text = ""   # 指令已被新 goal 或新指令取代，清理尾部防陈旧
+                else:
+                    brief = self._brief(norm)
+                    if suppressed:
+                        # same-spot click was swallowed by the cooldown; tell the model so it
+                        # does not immediately re-emit the identical click next round.
+                        last_desc = brief + "(同位置冷却中,已跳过)"
+                    else:
+                        last_desc = brief if brief else ("N(本步不操作)" if raw_txt.strip() else last_desc)
+                    if not exec_ok and not suppressed:
+                        last_desc += "(执行未确认)"
                     rem_sem = []
                     for (t_sub, e_sub) in self._pending_sem:
-                        if e_sub <= self._cur_ep:
+                        if e_sub <= ep:
                             self.semantic_hist.append((time.time() - t_sub) * 1000.0)
                             if len(self.semantic_hist) > 200:
                                 self.semantic_hist = self.semantic_hist[-200:]
                         else:
                             rem_sem.append((t_sub, e_sub))
                     self._pending_sem = rem_sem
-                with self._lock:
+                    if inject_use and self._inject_text == inject and not self._directive_rounds:
+                        self._inject_text = ""
+                    self.last_ttft_ms = round(ttft_ms, 1) if ttft_ms is not None else None
                     self.cycles += 1
                     self.hist.append({
                         "t": round(time.time(), 2),
                         "decision_ms": round(decision_ms, 1),
                         "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
                         "exec_ms": round(exec_ms, 1),
-                        "total_ms": round(total_ms, 1),
+                        "total_ms": round((t_exec - t0) * 1000.0, 1),
                         "n": len(norm),
-                        "ok": parse_ok,
+                        "ok": bool(norm),
+                        "suppressed": suppressed,
                     })
                     if len(self.hist) > 300:
                         self.hist = self.hist[-300:]
                     self.last_actions = [{"action": a["action"], **{k: v for k, v in (a.get("args") or {}).items() if k in ("x", "y", "keys", "count")}} for a in norm[:3]]
-                # 每 20 轮往时间轴写一条汇总，方便在 DSH 时间轴页看到快环是否在跑
-                if self.cycles % 20 == 0:
-                    self._timeline_note(self.cycles)
-            except Exception as e:
-                self._note_err(f"{type(e).__name__}: {e}")
-            # 按目标周期对齐：剩余时间才睡（睡眠不超目标周期）
+
             with self._lock:
                 target_ms = self.cfg["interval_ms"]
+                keep_alive = bool(self.cfg.get("keep_alive"))
             spent = (time.monotonic() - t0) * 1000.0
             remain = max(0.0, (target_ms - spent) / 1000.0)
-            if self._stop.is_set():
-                break
-            # 2026-12-27: idle auto-stop. The loop is woken on demand by submit() (semantic
-            # directives) and by the reflex monitor (scene jumps). When nothing is pending and no
-            # new instruction has arrived for IDLE_STOP_S, stop the loop so an idle desktop does not
-            # burn engine cycles. A new submit() restarts it (start() is idempotent).
-            with self._lock:
-                pending = bool(self._pending_sem) or bool(self._inject_text)
-            if not pending and (time.monotonic() - self._last_activity) > self.IDLE_STOP_S:
-                break
-            # Wake on new external instruction / scene jump instead of sleeping through it
-            self.wake.wait(remain)
+            if not keep_alive:
+                with self._lock:
+                    pending = bool(self._pending_sem) or bool(self._inject_text)
+                if not pending and (time.monotonic() - self._last_activity) > self.IDLE_STOP_S:
+                    break
+            # 极快空转保护：至少留 20ms 呼吸，避免引擎异常秒回时打满 CPU
+            self.wake.wait(max(0.02, remain))
         with self._lock:
             self.running = False
 
@@ -496,80 +628,75 @@ class FastLoop:
         with self._lock:
             if self._model:
                 return self._model
-        env_m = os.environ.get("LIVELY_BASALT_MODEL", "")
+        env_m = (self.cfg.get("model") or "").strip() or os.environ.get("LIVELY_BASALT_MODEL", "")
         m = env_m
         if not m:
             try:
                 with urllib.request.urlopen(self._url + "/v1/models", timeout=5) as r:
                     d = json.loads(r.read().decode("utf-8", "replace"))
                     lst = d.get("data") or []
-                    m = (lst[0].get("id") if lst else "") or "Qwen4-35B-A3B-Agentic387-UD-IQ4_XS"
+                    m = (lst[0].get("id") if lst else "") or "Qwen4-35B-A3B-abliterated-NVFP4"
             except Exception:
-                m = "Qwen4-35B-A3B-Agentic387-UD-IQ4_XS"
+                m = "Qwen4-35B-A3B-abliterated-NVFP4"
         with self._lock:
             self._model = m
         return m
 
-    def _decide(self, model: str, cfg: dict, last_desc: str, inject: str = ""):
+    def _decide(self, model: str, cfg: dict, last_desc: str, inject: str = "", ep: int | None = None):
         import base64
         vision = getattr(self._app, "vision", None)
-        got = vision.jpeg_bytes(quality=82, max_side=cfg["image_max_side"]) if vision is not None else None
+        got = vision.jpeg_bytes(quality=78, max_side=cfg["image_max_side"]) if vision is not None else None
         if got is None:
             raise RuntimeError("no fresh frame from perception")
         jpg, (w, h), age_ms = got
-        # 2026-12-27 插话延迟优化：planner 的历史前缀必须逐字节稳定。
-        # 首轮抓一帧作为「固定帧锚」存起来，之后每轮历史里的图都用它（画面变化由末尾
-        # 「屏幕: 上一步…」文本承载）。引擎 prompt cache 因此跨轮全命中，插话不再重读全量。
-        # 注意：本进程内的其它路径（/frame、感知层、快环执行后的视觉确认）仍用每轮新帧。
-        with self._lock:
-            if self._anchor_jpg is None:
-                self._anchor_jpg = jpg
-                self._anchor_b64 = base64.b64encode(jpg).decode("ascii")
-            anchor_b64 = self._anchor_b64
-        goal = cfg["goal"] or "通用桌面助手：按用户目标操作当前界面；没有明确目标或无需动作时输出 []。"
-        # 2026-12-27 cache-prefix layout (measured: cuts TTFT from 742ms -> 105~120ms on
-        # varying screens). Fixed instruction + goal stay in SYSTEM (stable prefix),
-        # image goes FIRST in user content, and the ONLY per-round changing text
-        # (last_desc) sits at the very END of the sequence. Putting varying text before
-        # the image invalidates all image-token KV cache every round.
-        sys_prompt = (SYSTEM + f"\n当前任务：{goal}\n顶层最多 {cfg['max_actions']} 项"
-                      f"（连续重复动作用 repeat 打包，不要堆很多 pause）。"
-                      f"直接输出紧凑 JSON 数组，不要用 markdown 代码块，不要解释。")
-        # 消息布局（2026-12-27 第二轮重构）：
-        #   system（固定） → 历史轮（已固化的指令+回复，逐轮稳定） → 尾部（图锚+固定文字，逐轮稳定）
-        # 注入指令的响应（raw_txt）作为 assistant 轮固化进历史 → 之后每轮前缀逐字节稳定，
-        # 引擎缓存全命中。画面变化由尾部文本（last_desc）承载，只有尾部几十字节逐轮变。
-        anchor_msg = [
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + anchor_b64}},
-            {"type": "text", "text": "画面锚点（上一帧截图）："},
+        b64 = base64.b64encode(jpg).decode("ascii")
+
+        goal = (cfg.get("goal") or "通用桌面助手：观察当前屏幕，无需动作时输出 N。").strip()
+        policy = (cfg.get("policy") or "").strip()
+        sys_prompt = SYSTEM + f"\n当前目标：{goal}"
+        if policy:
+            sys_prompt += f"\n策略要点：{policy[:200]}"
+
+        tail_parts = []
+        if inject:
+            tail_parts.append(f"用户最新插话(优先响应)：{inject}")
+        tail_parts.append(f"上次动作：{last_desc}。下一动作码：")
+        tail_text = " ｜ ".join(tail_parts)
+
+        # 布局：system（固定目标/策略前缀，跨轮命中 KV）-> user[1 张当前新图 + 末尾可变短文本]。
+        # 新图在每轮 user 最前，变化文本只在图后，不污染任何可复用前缀，也不重复编码历史图。
+        msgs = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}},
+                {"type": "text", "text": tail_text},
+            ]},
         ]
-        tail_text = f"屏幕: {last_desc}。下一组动作："
-        # 布局：system（固定）→ 历史轮（逐字节稳定，含图锚）→ 尾部（图锚+变化文字）
-        # 历史轮里的图也用固定锚（同一 JPEG 字节）→ 整个前缀逐字节稳定 → 缓存全命中。
-        msgs = [{"role": "system", "content": sys_prompt}]
-        with self._lock:
-            hist = list(self._hist)
-        for (hu, ha) in hist:
-            msgs.append({"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + anchor_b64}},
-                {"type": "text", "text": hu},
-            ]})
-            msgs.append({"role": "assistant", "content": ha})
-        msgs.append({"role": "user", "content": anchor_msg})
-        msgs.append({"role": "assistant", "content": "[]"})
-        msgs.append({"role": "user", "content": [{"type": "text", "text": tail_text}]})
         body = json.dumps({
-            "model": model, "messages": msgs, "max_tokens": cfg["max_tokens"],
+            "model": model, "messages": msgs, "max_tokens": int(cfg["max_tokens"]),
             "temperature": cfg["temperature"], "stream": True,
-            "chat_template_kwargs": {"enable_thinking": bool(cfg["think"])},
+            "session": "lively-fastloop",
+            "chat_template_kwargs": {"enable_thinking": False},
         }).encode("utf-8")
-        req = urllib.request.Request(self._url + "/v1/chat/completions", data=body,
-                                     headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(self._url + "/v1/chat/completions", data=body, headers={
+            "Content-Type": "application/json",
+            "x-session-id": "lively-fastloop",
+            "x-session-conversations": "1",
+            "x-priority": "fast",
+        })
         t0 = time.monotonic()
         ttft = None
         parts: list[str] = []
-        with urllib.request.urlopen(req, timeout=30) as r:
-            for raw in r:
+        resp = None
+        try:
+            resp = urllib.request.urlopen(req, timeout=12)
+            with self._resp_lock:
+                self._cur_resp = resp
+            if ep is not None and (self._stop.is_set() or self.plan_epoch != ep):
+                raise _StalePlan()
+            for raw in resp:
+                if ep is not None and (self._stop.is_set() or self.plan_epoch != ep):
+                    raise _StalePlan()
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
@@ -587,41 +714,104 @@ class FastLoop:
                     if ttft is None:
                         ttft = (time.monotonic() - t0) * 1000.0
                     parts.append(c)
+        except _StalePlan:
+            raise
+        except Exception as e:
+            if ep is not None and (self._stop.is_set() or self.plan_epoch != ep):
+                raise _StalePlan() from e
+            raise
+        finally:
+            with self._resp_lock:
+                if self._cur_resp is resp and resp is not None:
+                    self._cur_resp = None
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
         full = "".join(parts)
         return self._parse(full), (time.monotonic() - t0) * 1000.0, ttft, full
 
     @staticmethod
+    def _parse_dsl(txt: str) -> list:
+        """Parse compact action codes like 'C .85 .92; K e' into action dicts."""
+        s = (txt or "").strip().strip('`').strip()
+        out = []
+        verbs = {"c": "click", "click": "click", "r": "right", "right": "right",
+                 "m": "move", "move": "move", "k": "key", "key": "key",
+                 "t": "drag", "drag": "drag", "n": "none", "none": "none"}
+        for seg in re.split(r"[;\n；]", s):
+            seg = seg.strip().strip('",，。 ')
+            if not seg:
+                continue
+            m = re.match(r"^([A-Za-z]+)\b(.*)$", seg)
+            if not m:
+                continue
+            kind = verbs.get(m.group(1).lower())
+            rest = m.group(2).strip()
+            if kind in (None, "none"):
+                continue
+            if kind in ("click", "right", "move"):
+                nums = re.findall(r"[-+]?\d*\.?\d+", rest)
+                if len(nums) >= 2:
+                    x, y = float(nums[0]), float(nums[1])
+                    if not (0 <= x <= 1 and 0 <= y <= 1):
+                        # 模型给了像素坐标时的兜底换算按 0~1 裁剪（仅异常兜底）
+                        continue
+                    args = {"x": x, "y": y}
+                    if kind == "right":
+                        args["button"] = "right"
+                    out.append({"action": "click" if kind != "move" else "move", "args": args})
+            elif kind == "key":
+                key = rest.split()[0].strip('",') if rest else ""
+                if key:
+                    out.append({"action": "key", "args": {"keys": key.lower()}})
+            elif kind == "drag":
+                nums = re.findall(r"[-+]?\d*\.?\d+", rest)
+                if len(nums) >= 4:
+                    vals = [float(v) for v in nums[:4]]
+                    if all(0 <= v <= 1 for v in vals):
+                        out.append({"action": "drag", "args": {"x1": vals[0], "y1": vals[1], "x2": vals[2], "y2": vals[3]}})
+            if len(out) >= 3:
+                break
+        return out
+
+    @staticmethod
     def _parse(txt: str) -> list:
-        s = txt.strip()
+        s = (txt or "").strip()
+        if not s:
+            return []
         s = re.sub(r"^```(?:json)?|```$", "", s, flags=re.M).strip()
-        # 找第一个 [ ... ] 平衡片段
-        start = s.find("[")
-        if start >= 0:
-            depth = 0
-            for i in range(start, len(s)):
-                if s[i] == "[":
-                    depth += 1
-                elif s[i] == "]":
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            arr = json.loads(s[start:i + 1])
-                            return arr if isinstance(arr, list) else []
-                        except Exception:
-                            break
-        start = s.find("{")
-        if start >= 0:
-            end = s.rfind("}")
-            if end > start:
-                try:
-                    obj = json.loads(s[start:end + 1])
-                    if isinstance(obj, dict):
-                        if isinstance(obj.get("actions"), list):
-                            return obj["actions"]
-                        return [obj]
-                except Exception:
-                    pass
-        return []
+        # JSON 优先兼容（慢脑或模型习惯输出 JSON 时仍可解析）
+        if "[" in s or "{" in s:
+            start = s.find("[")
+            if start >= 0:
+                depth = 0
+                for i in range(start, len(s)):
+                    if s[i] == "[":
+                        depth += 1
+                    elif s[i] == "]":
+                        depth -= 1
+                        if depth == 0:
+                            try:
+                                arr = json.loads(s[start:i + 1])
+                                if isinstance(arr, list) and arr:
+                                    return arr
+                            except Exception:
+                                break
+            start = s.find("{")
+            if start >= 0:
+                end = s.rfind("}")
+                if end > start:
+                    try:
+                        obj = json.loads(s[start:end + 1])
+                        if isinstance(obj, dict):
+                            if isinstance(obj.get("actions"), list):
+                                return obj["actions"]
+                            return [obj]
+                    except Exception:
+                        pass
+        return FastLoop._parse_dsl(s)
 
     @staticmethod
     def _normalize(arr: list, cap: int, _depth: int = 0) -> list:
@@ -680,6 +870,53 @@ class FastLoop:
                 extra = str(args["keys"])
             parts.append(f"{a['action']}{extra}")
         return "; ".join(parts)
+
+    def _should_suppress_click(self, norm: list) -> bool:
+        """True when the FIRST action is a click at (nearly) the same spot as the last
+        click and inside the cooldown window — i.e. same-spot spam on a static screen.
+        Records the click position when NOT suppressed so the next round can compare.
+        Only click-family actions participate; move/key/drag pass through untouched."""
+        if not norm:
+            return False
+        a0 = norm[0]
+        if a0.get("action") not in ("click", "click_here"):
+            return False
+        args = a0.get("args") or {}
+        if a0.get("action") == "click_here":
+            # in-place clicks have no x/y; treat as same-spot only vs another click_here
+            x, y = None, None
+        else:
+            x, y = args.get("x"), args.get("y")
+            if not (isinstance(x, (int, float)) and isinstance(y, (int, float))):
+                return False
+        now = time.monotonic()
+        with self._lock:
+            last = self._last_click
+        if last is not None:
+            lx, ly, lt = last
+            if (now - lt) < self.CLICK_COOLDOWN_S:
+                if x is None and y is None:
+                    return True   # click_here vs click_here within cooldown
+                if x is not None and y is not None:
+                    if abs(x - lx) <= self.CLICK_SAME_SPOT and abs(y - ly) <= self.CLICK_SAME_SPOT:
+                        return True
+        return False
+
+    def _record_click(self, norm: list) -> None:
+        """Store the click position of the first click-family action for cooldown comparison."""
+        if not norm:
+            return
+        a0 = norm[0]
+        if a0.get("action") not in ("click", "click_here"):
+            return
+        args = a0.get("args") or {}
+        x, y = args.get("x"), args.get("y")
+        if not (isinstance(x, (int, float)) and isinstance(y, (int, float))):
+            x, y = None, None
+        with self._lock:
+            self._last_click = (float(x) if x is not None else 0.0,
+                                float(y) if y is not None else 0.0,
+                                time.monotonic())
 
     def _note_err(self, msg: str) -> None:
         with self._lock:

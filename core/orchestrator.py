@@ -50,6 +50,7 @@ class Orchestrator:
         exec_max_steps: int = 0,  # 0 = WorkerAgent default (10); for tests
         agent_max_steps: int = 0,  # 0 = WorkerAgent default (10); for tests
         fast_loop=None,  # optional FastLoop: real-time / game directives go through the fast loop (local geometry <100ms, semantic planner ~1s) instead of the worker LLM queue
+        coord_standby: bool = False,  # when True, coord brain stays registered (6-branch topology unchanged) but is never woken by task triggers and never executes advice — external driver (e.g. DSH lively_act) owns the mouse and basalt KV cache
     ) -> None:
         # NOTE: use `is not None`, not `timeline or Timeline()` - Timeline implements
         # __len__, so an empty Timeline is falsy and would be silently discarded.
@@ -71,6 +72,7 @@ class Orchestrator:
         # planner for ~1s) instead of the worker LLM queue (5-9s per turn + frame-stale drops).
         # The worker path stays for multi-step real work (code / files / commands).
         self._fast_loop = fast_loop
+        self._coord_standby = bool(coord_standby)
         # task mode state (the user's "go play TFT" scenario): the coord brain only thinks while a task is active; the chat brains tell the user what's happening.
         self._task_name = ""          # e.g. "云顶之弈" (empty = no task mode)
         self._task_active = False
@@ -100,8 +102,11 @@ class Orchestrator:
         """Turn task mode on/off. When on, SCREEN / HEARTBEAT triggers wake the coord brain (the trigger engine gates them); when off, the desktop stays quiet."""
         self._task_active = active
         self._task_name = name if active else ""
-        self._te.set_task_active(active)
-        self._tl.append("task_state", {"active": active, "task": name, "source": "orchestrator"})
+        # coord_standby: keep task_state bookkeeping for callers, but keep trigger engine's
+        # task gate closed so SCREEN / HEARTBEAT never wake coord onto basalt.
+        self._te.set_task_active(False if self._coord_standby else active)
+        self._tl.append("task_state", {"active": active, "task": name, "source": "orchestrator",
+                                       **({"coord_standby": True} if self._coord_standby else {})})
 
     def is_task_active(self) -> bool:
         return self._task_active
@@ -119,6 +124,9 @@ class Orchestrator:
         """
         advice = str(thought.get("advice") or "").strip()
         if not advice:
+            return
+        if self._coord_standby:
+            # external driver owns mouse & engine; never push coord advice into fast_loop or workers
             return
         # 2026-12-27: coord advice for real-time / game work goes through the fast loop, not the
         # worker LLM queue. The coord brain's advice is a short action directive ("click the blue

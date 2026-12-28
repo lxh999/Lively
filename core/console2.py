@@ -468,7 +468,15 @@ class Handler(BaseHTTPRequestHandler):
             op = str(kw.pop("op", "start")).lower()
             fl = self._fastloop(create=True)
             try:
-                if op == "stop":
+                if op == "reflex_add":
+                    out = fl.reflex_add(kw.get("rule") or kw)
+                elif op == "reflex":
+                    out = fl.reflex_set(kw.get("rules") or [], scope=kw.get("scope"), replace=bool(kw.get("replace", True)))
+                elif op == "reflex_remove":
+                    out = fl.roi_reflex.remove_rule(str(kw.get("name") or "")) if getattr(fl, "roi_reflex", None) is not None else {"ok": False}
+                elif op == "reflex_clear":
+                    out = fl.roi_reflex.clear() if getattr(fl, "roi_reflex", None) is not None else {"ok": True}
+                elif op == "stop":
                     out = fl.stop()
                 elif op in ("say", "submit"):
                     out = fl.submit(str(kw.get("text") or kw.get("goal") or ""))
