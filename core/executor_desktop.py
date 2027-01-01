@@ -1117,7 +1117,9 @@ def _tft_driver_running() -> bool:
         k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
         k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
         k.CloseHandle.argtypes = [ctypes.c_void_p]
-        h = k.OpenProcess(0x0100, False, pid)  # PROCESS_QUERY_INFORMATION
+        # 2026-12-30 fix: 原为 0x0100（PROCESS_SET_QUOTA，打不开句柄 -> 永远 False），
+        # 对齐 Skydive tft_control.driver_running 用 0x1000 PROCESS_QUERY_LIMITED_INFORMATION。
+        h = k.OpenProcess(0x1000, False, pid)
         if not h:
             return False
         code = ctypes.c_uint32()

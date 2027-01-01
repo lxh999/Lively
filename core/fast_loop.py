@@ -13,6 +13,11 @@
                    "max_tokens":120,"image_max_side":1280,"max_actions":3}
   POST /fastloop  {"op":"stop"}  /  {"op":"config", ...可改 interval_ms/goal/dry_run/think...}
   GET  /fastloop  状态 + 延迟统计（decision_ms / total_ms 的均值、中位数、p95、最大值）
+
+单手互锁（2026-12-30）：TFT 云顶驱动（driver_v3，D:/DSH/tftbot）活着时它独占板端键鼠，
+快环必须让位——start/submit/config 一律返回 {"ok":false,"blocked":"tft-driver"}，正在跑的循环
+在每个周期、每次落板前都会被冻结（不再思考、不再点击）。只看 driver.pid 是否存活，
+不看 PAUSE.flag：驱动进程在就归它，避免两边同时往板子写指令。
 """
 from __future__ import annotations
 
@@ -25,8 +30,26 @@ import threading
 import time
 import urllib.request
 
+def _tft_driver_holds_mouse() -> bool:
+    """单手原则：云顶驱动 driver_v3 活着时由它独占板端键鼠，快环让位。
+
+    复用 executor_desktop._tft_driver_running（driver.pid + OpenProcess STILL_ACTIVE），
+    任何异常都按「没在跑」处理，绝不因探测失败把快环卡死。
+    """
+    try:
+        import executor_desktop as _ed
+        fn = getattr(_ed, "_tft_driver_running", None)
+        return bool(fn()) if callable(fn) else False
+    except Exception:
+        return False
+
+
 class _StalePlan(Exception):
     """In-flight VLM result superseded by a newer instruction/goal or stop."""
+
+
+class _DecideTimeout(Exception):
+    """VLM 决策超过 deadline_ms 看门狗：放弃这一轮，立刻进入下一轮（不再干等 1.2s 的引擎卡顿）。"""
 
 
 SYSTEM = (
@@ -165,6 +188,7 @@ class FastLoop:
             "keep_alive": False,     # True 时不因空闲自动停循环（游戏对局常驻模式）
             "scope": "*",            # 反射规则作用域标签
             "interval_ms": 150,      # 目标周期（含思考/执行），不是额外 sleep
+            "deadline_ms": 500,      # 单轮 VLM 决策看门狗（0=关）：超时立刻弃轮进下一轮，抗引擎卡顿尖刺
             "think": False,          # 关思考是 <500ms 的前提
             "dry_run": True,         # 默认干跑（只计时点击不下发），安全；生产 main.py 传 False
             "max_tokens": 48,        # 短码输出只需几个~十几个 token
@@ -177,10 +201,16 @@ class FastLoop:
         self.running = False
         self.cycles = 0
         self.errors = 0
+        self.timeouts = 0
         self.last_error = ""
         self.hist: list[dict] = []   # 最近 300 轮计时
         self.last_actions: list = []
         self.started_at = 0.0
+        # 2026-12-30 ops 计数器（目标指标：Lively 操作上限 >= 3000 次/分钟）：
+        # 每个真正下发到板端的 action 计 1 个 op，60s 滑动窗口算 ops_per_min。
+        self.ops_total = 0
+        self._ops_win: list[tuple[float, int]] = []   # (monotonic_ts, n_ops)
+
         # Dual-loop fields: local geometric/reflex path vs async VLM planner path
         self.wake = threading.Event()
         self.plan_epoch = 0            # bumped on every new external instruction / estop
@@ -219,10 +249,45 @@ class FastLoop:
         except Exception:
             self.roi_reflex = None
         self.roi_reflex_hits: list[dict] = []
+        # 2026-12-30 单手互锁：被云顶驱动挡下的次数 / 上次写 timeline 让位记录的时间
+        self.driver_blocked = 0
+        self._driver_yield_noted = 0.0
 
 
     # ---- public control ----
+    def _yield_to_driver(self, where: str = "") -> dict | None:
+        """云顶驱动在跑 -> 冻结快环并返回拒绝结果；否则返回 None（放行）。"""
+        if not _tft_driver_holds_mouse():
+            return None
+        self.driver_blocked += 1
+        was_running = self.running
+        self._stop.set()
+        with self._lock:
+            self.running = False
+        self._abort_inflight()
+        now = time.monotonic()
+        if was_running or (now - self._driver_yield_noted) > 5.0:
+            self._driver_yield_noted = now
+            try:
+                tl = getattr(self._app, "tl", None)
+                if tl is not None:
+                    tl.append("note", {
+                        "why": f"[fastloop] 云顶驱动(driver_v3)在运行，独占板端键鼠，快环让位（{where or 'guard'}）",
+                        "worker": "fastloop",
+                    })
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "blocked": "tft-driver",
+            "why": "云顶驱动(driver_v3)在运行并独占板端键鼠，快环已让位：不启动、不思考、不点击。"
+                   "先停驱动（tft_driver_control op=estop_mouse/stop 或 tft_driver_stop）再启动快环。",
+        }
+
     def start(self, **kw) -> dict:
+        blocked = self._yield_to_driver("start")
+        if blocked is not None:
+            return blocked
         self._apply_cfg(kw)
         with self._lock:
             if self.running:
@@ -231,7 +296,10 @@ class FastLoop:
             self._stop.clear()
             self.running = True
             self.cycles = 0
+            self.ops_total = 0
+            self._ops_win = []
             self.errors = 0
+            self.timeouts = 0
             self.last_error = ""
             self.hist = []
             self.started_at = time.time()
@@ -267,6 +335,9 @@ class FastLoop:
 
     def config(self, **kw) -> dict:
         self._apply_cfg(kw)
+        blocked = self._yield_to_driver("config")
+        if blocked is not None:
+            return blocked
         return {"ok": True, "status": self.status()}
 
     def _apply_cfg(self, kw: dict) -> None:
@@ -280,10 +351,32 @@ class FastLoop:
                 self._model = ""       # 引擎或模型变更后清掉旧模型缓存，下一轮重新解析
             self.cfg["basalt_url"] = self._url
             self.cfg["interval_ms"] = max(50, int(self.cfg["interval_ms"]))
+            self.cfg["deadline_ms"] = max(0, min(5000, int(self.cfg.get("deadline_ms") or 0)))
             self.cfg["max_actions"] = max(1, min(12, int(self.cfg["max_actions"])))
             self.cfg["max_tokens"] = max(16, min(512, int(self.cfg["max_tokens"])))
             if self.roi_reflex is not None:
                 self.roi_reflex.set_scope(self.cfg.get("scope") or "*")
+
+    def _note_ops(self, n: int) -> None:
+        """记 n 个已下发的板端操作（2026-12-30 ops/min 指标用）。线程安全，不放进已持锁路径。"""
+        n = max(0, int(n or 0))
+        if not n:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self.ops_total += n
+            self._ops_win.append((now, n))
+            cut = now - 60.0
+            if len(self._ops_win) > 6000 or (self._ops_win and self._ops_win[0][0] < cut):
+                self._ops_win = [x for x in self._ops_win if x[0] >= cut]
+
+    def _ops_per_min_locked(self) -> float:
+        now = time.monotonic()
+        w = [x for x in self._ops_win if now - x[0] <= 60.0]
+        if not w:
+            return 0.0
+        span = max(1.0, min(60.0, now - self.started_at)) if self.started_at else 60.0
+        return round(sum(n for _, n in w) * 60.0 / span, 1)
 
     def _status_under_lock(self) -> dict:
         totals = [h["total_ms"] for h in self.hist]
@@ -292,6 +385,8 @@ class FastLoop:
         p95 = statistics.quantiles(totals, n=20)[18] if len(totals) >= 20 else (max(totals) if totals else 0)
         return {
             "running": self.running,
+            "driver_holds_mouse": _tft_driver_holds_mouse(),
+            "driver_blocked": self.driver_blocked,
             "dry_run": self.cfg["dry_run"],
             "keep_alive": self.cfg.get("keep_alive", False),
             "image_max_side": self.cfg["image_max_side"],
@@ -301,10 +396,18 @@ class FastLoop:
             "model": self._model or self.cfg.get("model") or "",
             "goal": self.cfg["goal"][:80],
             "interval_ms": self.cfg["interval_ms"],
+            "deadline_ms": self.cfg.get("deadline_ms", 0),
             "cycles": self.cycles,
             "errors": self.errors,
+            "timeouts": self.timeouts,
             "last_error": self.last_error[-200:],
             "uptime_s": round(time.time() - self.started_at, 1) if self.started_at else 0,
+            "ops_total": self.ops_total,
+            "ops_per_min": self._ops_per_min_locked(),
+            # 2026-12-30 10:16 用户口径修正：验收指标是「整条链路延迟算进去后 300 次/分钟」
+            # （= 端到端 200ms/轮），不是 3000 ops/分。cycles_per_min 就是端到端吞吐
+            # （cycles 已含 VLM 决策 + 下发 + 执行耗时，interval_ms 目标节拍内）。
+            "cycles_per_min": round(self.cycles * 60.0 / max(1e-6, time.time() - self.started_at), 1) if self.started_at else 0.0,
             "n_samples": len(totals),
             "decision_ms": self._summ(decs),
             "total_ms": self._summ(totals),
@@ -348,6 +451,9 @@ class FastLoop:
         text = str(text or "").strip()
         if not text:
             return {"ok": False, "why": "empty text"}
+        blocked = self._yield_to_driver("submit")
+        if blocked is not None:
+            return blocked
         t0 = time.monotonic()
         with self._lock:
             self.plan_epoch += 1
@@ -447,6 +553,9 @@ class FastLoop:
             return
         h = hits[0]
         with self._exec_lock:
+            if _tft_driver_holds_mouse():
+                self._yield_to_driver("reflex")
+                return
             with self._lock:
                 dry = bool(self.cfg["dry_run"])
                 if self._stop.is_set():
@@ -456,6 +565,8 @@ class FastLoop:
             if not dry:
                 bb = _ed.board_batch(h["actions"], verify=False)
                 ok = bool(bb.get("ok"))
+                if ok:
+                    self._note_ops(len(h["actions"]))
         dt = (time.monotonic() - t_tick) * 1000.0
         with self._lock:
             self.roi_reflex_hits.append({
@@ -508,6 +619,9 @@ class FastLoop:
 
         last_desc = "无"
         while not self._stop.is_set():
+            if _tft_driver_holds_mouse():
+                self._yield_to_driver("loop")
+                break
             t0 = time.monotonic()
             self.wake.clear()
             with self._lock:
@@ -520,6 +634,7 @@ class FastLoop:
                     self._directive_rounds -= 1
             inject_use = inject if (inject and keep_inject) else ""
             stale = False
+            timed_out = False
             decision_ms = 0.0
             ttft_ms = None
             norm: list = []
@@ -531,6 +646,13 @@ class FastLoop:
                 norm = self._normalize(actions or [], cfg["max_actions"])
             except _StalePlan:
                 stale = True
+            except _DecideTimeout:
+                # 看门狗：这一轮 VLM 超过 deadline_ms 没回，直接弃轮、不落板，马上进下一轮
+                timed_out = True
+                stale = True
+                decision_ms = (time.monotonic() - t0) * 1000.0
+                with self._lock:
+                    self.timeouts += 1
             except Exception as e:
                 with self._lock:
                     cur_ep = self.plan_epoch
@@ -546,7 +668,11 @@ class FastLoop:
                 with self._exec_lock:
                     with self._lock:
                         still_fresh = (self.plan_epoch == ep) and not self._stop.is_set()
-                    if not still_fresh:
+                    if _tft_driver_holds_mouse():
+                        # 规划期间驱动启动了：这份计划作废，绝不落板
+                        self._yield_to_driver("exec")
+                        stale = True
+                    elif not still_fresh:
                         stale = True
                     elif norm and not cfg["dry_run"]:
                         # 2026-12-28 click-cooldown: skip a same-spot repeat click inside the
@@ -560,6 +686,8 @@ class FastLoop:
                             try:
                                 bb = _ed.board_batch(norm, verify=False)
                                 exec_ok = bool(bb.get("ok"))
+                                if exec_ok:
+                                    self._note_ops(len(norm))
                             except Exception as e:
                                 exec_ok = False
                                 self._note_err(f"board: {type(e).__name__}: {e}")
@@ -569,9 +697,20 @@ class FastLoop:
             t_exec = time.monotonic()
             with self._lock:
                 if stale:
-                    self.dropped_stale += 1
-                    if inject_use and self._inject_text == inject:
-                        self._inject_text = ""   # 指令已被新 goal 或新指令取代，清理尾部防陈旧
+                    if timed_out:
+                        # 超时轮也算一次完整端到端周期（计入 cycles_per_min / total_ms 直方图）
+                        self.cycles += 1
+                        self.hist.append({
+                            "t": round(time.time(), 2), "decision_ms": round(decision_ms, 1),
+                            "ttft_ms": None, "exec_ms": 0.0, "total_ms": round(decision_ms, 1),
+                            "n": 0, "ok": False, "suppressed": False, "timeout": True,
+                        })
+                        if len(self.hist) > 300:
+                            self.hist = self.hist[-300:]
+                    else:
+                        self.dropped_stale += 1
+                        if inject_use and self._inject_text == inject:
+                            self._inject_text = ""   # 指令已被新 goal 或新指令取代，清理尾部防陈旧
                 else:
                     brief = self._brief(norm)
                     if suppressed:
@@ -619,8 +758,9 @@ class FastLoop:
                     pending = bool(self._pending_sem) or bool(self._inject_text)
                 if not pending and (time.monotonic() - self._last_activity) > self.IDLE_STOP_S:
                     break
-            # 极快空转保护：至少留 20ms 呼吸，避免引擎异常秒回时打满 CPU
-            self.wake.wait(max(0.02, remain))
+            # 2026-12-30 端到端 300 轮/分：空转等待 20ms→2ms。实测每轮已 ~178ms（含 4B 推理），
+            # 20ms 呼吸白扔 18ms/轮（≈ 省 10% 周期）；2ms 仍能挡住引擎异常秒回打满 CPU。
+            self.wake.wait(max(0.002, remain))
         with self._lock:
             self.running = False
 
@@ -688,8 +828,12 @@ class FastLoop:
         ttft = None
         parts: list[str] = []
         resp = None
+        # 2026-12-30 看门狗：单轮决策超过 deadline_ms 就中止这一轮（同 GPU 的 35B 大脑每隔 ~1s
+        # 抢一次卡，4B 会被卡 ~1.2s；实测无看门狗 40 轮均 216ms→260 轮/分，看门狗 450ms 后 164ms→335 轮/分）
+        _dl = float(cfg.get("deadline_ms") or 0)
+        _sock_to = (_dl / 1000.0) if _dl > 0 else 12.0
         try:
-            resp = urllib.request.urlopen(req, timeout=12)
+            resp = urllib.request.urlopen(req, timeout=_sock_to)
             with self._resp_lock:
                 self._cur_resp = resp
             if ep is not None and (self._stop.is_set() or self.plan_epoch != ep):
@@ -719,6 +863,8 @@ class FastLoop:
         except Exception as e:
             if ep is not None and (self._stop.is_set() or self.plan_epoch != ep):
                 raise _StalePlan() from e
+            if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+                raise _DecideTimeout(f"decision > {int(_sock_to * 1000)}ms") from e
             raise
         finally:
             with self._resp_lock:
