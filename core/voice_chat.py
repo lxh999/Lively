@@ -47,8 +47,32 @@ def _port_open(port: int) -> bool:
         return False
 
 
-def services_status() -> dict:
-    return {"tts": _port_open(TTS_PORT), "asr": _port_open(ASR_PORT)}
+def services_status(max_age: float = 3.0, probe_timeout: float = 0.25) -> dict:
+    """TTS/ASR 端口存活探测，带 TTL 缓存且永不排队。
+    2026-12-30：重启后音频服务未起时端口探测会各自等满超时；原先该函数在
+    VoiceChat.snapshot() 的锁内被每个 /events 请求调用，串行排队把 :5003 拖到 30s+。
+    现在：缓存 max_age 秒内直接返回；缓存过期时只有一个线程真去探测（非阻塞抢标记），
+    其余线程立刻拿到上一次（哪怕稍旧）的结果。"""
+    now = time.monotonic()
+    cached = _SVC_CACHE.get("v") or {"tts": False, "asr": False}
+    if now - _SVC_CACHE.get("t", 0.0) < max_age:
+        return dict(cached)
+    if not _SVC_PROBE_LOCK.acquire(blocking=False):
+        return dict(cached)
+    try:
+        now = time.monotonic()
+        if now - _SVC_CACHE.get("t", 0.0) < max_age:
+            return dict(_SVC_CACHE.get("v") or cached)
+        v = {"tts": _port_open(TTS_PORT), "asr": _port_open(ASR_PORT)}
+        _SVC_CACHE["v"] = v
+        _SVC_CACHE["t"] = time.monotonic()
+        return dict(v)
+    finally:
+        _SVC_PROBE_LOCK.release()
+
+
+_SVC_CACHE: dict = {"t": 0.0, "v": None}
+_SVC_PROBE_LOCK = threading.Lock()
 
 
 def _tts_busy(tts) -> bool:
@@ -118,10 +142,13 @@ class VoiceChat:
             self._noise = self._noise[-150:]
 
     def snapshot(self) -> dict:
+        # 2026-12-30：锁内只做内存字段的瞬时拷贝，所有可能阻塞的调用（TTS 播放状态、
+        # 端口探测）一律移到锁外——否则 /events 的 HTTP 线程会在 self._lock 上排成长龙。
         with self._lock:
             mic = self._mic
+            tts = self.tts
             alive = bool(mic and mic._thread and mic._thread.is_alive())
-            return {
+            data = {
                 "active": self.active,
                 "status": self.status,
                 "error": self.error,
@@ -131,15 +158,16 @@ class VoiceChat:
                 "energy_gate": round(self.energy_gate, 1),
                 "sentences": self.sentences,
                 "mic_alive": alive,
-                "muted": _tts_busy(self.tts),
                 "broadcast": self.broadcast,
                 "device": self.device,
                 "no_signal": bool(self.active and self._active_since
                                   and time.monotonic() - self._active_since > 5.0
                                   and self.energy_peak < 1.0),
                 "tts": self._tts_stats(),
-                "services": services_status(),
             }
+        data["muted"] = _tts_busy(tts)
+        data["services"] = services_status()
+        return data
 
     def _tts_stats(self) -> dict:
         t = self.tts
@@ -154,40 +182,50 @@ class VoiceChat:
         }
 
     def toggle(self) -> dict:
+        stopped = False
         with self._lock:
             if self.active or self.status == "starting":
                 self._stop_locked()
-                return self.snapshot()
-        self.start()
+                stopped = True
+        if not stopped:
+            self.start()
         return self.snapshot()
 
     def toggle_broadcast(self) -> dict:
         """Flip the TTS broadcast switch. Off = replies are text-only (no speech latency)."""
         with self._lock:
             self.broadcast = not self.broadcast
-            if not self.broadcast and self.tts is not None:
-                try:
-                    self.tts.cancel_current()   # drop anything already queued for speech
-                except Exception:
-                    pass
-            return self.snapshot()
+            off = not self.broadcast
+            tts = self.tts
+        if off and tts is not None:
+            try:
+                tts.cancel_current()   # drop anything already queued for speech
+            except Exception:
+                pass
+        return self.snapshot()
 
     def set_broadcast(self, on: bool) -> dict:
         with self._lock:
             self.broadcast = bool(on)
-            if not on and self.tts is not None:
-                try:
-                    self.tts.cancel_current()
-                except Exception:
-                    pass
-            return self.snapshot()
+            off = not self.broadcast
+            tts = self.tts
+        if off and tts is not None:
+            try:
+                tts.cancel_current()
+            except Exception:
+                pass
+        return self.snapshot()
 
     def start(self) -> dict:
+        already = False
         with self._lock:
             if self.active or self.status == "starting":
-                return self.snapshot()
-            self.status = "starting"
-            self.error = ""
+                already = True
+            else:
+                self.status = "starting"
+                self.error = ""
+        if already:
+            return self.snapshot()
         # Barge-in flush thread runs for the whole call (not just while the mic worker lives), so
         # buffered speech is always dispatched once TTS goes quiet. It reads self._asr when it fires.
         threading.Thread(target=self._barge_flush_loop, daemon=True,
