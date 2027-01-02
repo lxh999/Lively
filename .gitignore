@@ -6,3 +6,11 @@ build/
 dist/
 logs/
 timeline.jsonl*
+runs/
+data/
+*.log
+.pytest_cache/
+*.pkl
+*.npz
+*.onnx
+*.pt

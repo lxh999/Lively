@@ -157,6 +157,8 @@ class Lively:
         # persistent voice call (console 语聊 button): auto-starts ASR/TTS services on demand
         from voice_chat import VoiceChat
         self.voice_chat = VoiceChat(self.orch, tts=self.tts)
+        # 2027-01-02 duplex: TTS reports on_spoken (spoken segments) and stops NOW on barge/interrupt
+        self.orch.set_tts(self.tts)
 
     def start(self) -> None:
         self.orch.start()
@@ -175,6 +177,7 @@ class Lively:
                 self.voice_chat.tts = None
             else:
                 print("[lively] TTS online:", TTS_URL)
+                self.orch.set_tts(self.tts)
                 import threading
                 threading.Thread(target=_watch_replies, args=(self,), daemon=True).start()
 
@@ -225,21 +228,49 @@ def _watch_replies(app: Lively) -> None:
         return
     seen_n = app.tl.last_n()
     while True:
-        for e in app.tl.all():
+        try:
+            events = app.tl.all()
+        except Exception:
+            time.sleep(0.1)
+            continue
+        for e in events:
             if e.n <= seen_n:
                 continue
             seen_n = e.n
-            if e.kind != "reply":
-                continue
-            text = e.data.get("text", "").strip()
-            if not text:
-                continue
             # Broadcast off: replies stay text-only, skipping the whole speech-synthesis latency.
             vc = getattr(app, "voice_chat", None)
             if vc is not None and not getattr(vc, "broadcast", True):
                 continue
-            app.tts.say(text)
-        time.sleep(0.2)
+            if e.kind == "reply_segment":
+                # 2027-01-02 duplex 按句播报: every FINAL sentence goes to TTS the moment it lands
+                # (final=False revisions are live captions only, never spoken)
+                if not e.data.get("final"):
+                    continue
+                seg = (e.data.get("text") or "").strip()
+                if not seg:
+                    continue
+                try:
+                    app.tts.say(seg, reply_id=e.data.get("reply_id"), idx=e.data.get("idx"))
+                except Exception:
+                    pass
+                continue
+            if e.kind in ("duplex_barge", "duplex_interrupt"):
+                # stop playback now (the coordinator already called cancel_current; this is the backstop)
+                try:
+                    app.tts.cancel_current()
+                except Exception:
+                    pass
+                continue
+            if e.kind != "reply":
+                continue
+            if e.data.get("reply_id"):
+                # duplex reply: its sentences were already queued to TTS via reply_segment events
+                continue
+            text = e.data.get("text", "").strip()
+            if not text:
+                continue
+            app.tts.say(text)                  # legacy (fastpath / non-duplex) whole-text reply
+        time.sleep(0.04)
 
 
 def main() -> None:

@@ -21,6 +21,7 @@ Usage:
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Callable
@@ -28,7 +29,8 @@ from typing import Callable
 from timeline import Timeline, Event
 from trigger import TriggerEngine, Priority, Trigger, CHAT_BRANCHES, WORKER_BRANCHES
 from router import Router
-from engine import EngineClient
+from engine import EngineClient, BasaltEngine
+from duplex import DuplexCoordinator
 from workers import WorkerAgent, ChatBrainWorker, CoordBrainWorker
 
 
@@ -62,6 +64,16 @@ class Orchestrator:
         )
         self._router = Router(self._tl, engine=engine)
         self._engine = engine
+        # 2027-01-02 对话全双工: the single turn state machine shared by trigger/router/chat brains/voice/TTS.
+        self._duplex = DuplexCoordinator(self._tl, engine=engine)
+        self._duplex.set_on_new_turn(self._dispatch_drained)
+        self._router.attach_duplex(self._duplex)
+        try:
+            _cls = self._make_duplex_classifier()
+            if _cls is not None:
+                self._duplex.set_classifier(_cls)
+        except Exception:
+            pass
         self._poll = poll_interval
         self._running = False
         self._thread: threading.Thread | None = None
@@ -91,7 +103,8 @@ class Orchestrator:
             self._router.register(wname, w)
         for cname in CHAT_BRANCHES:
             c = ChatBrainWorker(engine, vision=vision, on_text_delta=on_tts_delta,
-                                session_id=f"lively-{cname}")
+                                session_id=f"lively-{cname}", router=self._router,
+                                duplex=self._duplex)
             self._router.register(cname, c)
         coord = CoordBrainWorker(engine, vision=vision, on_thought=self._on_thought)
         self._router.register("coord", coord)
@@ -237,7 +250,16 @@ class Orchestrator:
         if anchor:
             data["frame_anchor"] = anchor
         ev = self._tl.append("user_speech", data)
-        self._te.note_speech(True, ev, immediate=True)
+        # 2027-01-02 duplex: typed text goes through the same turn state machine. Idle -> "none" (fresh
+        # turn, legacy rotation/cancel); an active turn -> typed sentence interrupts (scoped cancel, the
+        # legacy behaviour), a typed continuation ("还有…") steers into the running live reply.
+        disp = self._duplex.note_utterance(text, kind="final", src="text", event=ev)
+        try:
+            self._tl.append("note", {"why": f"duplex: {disp} <- (text) {text[:60]}", "disposition": disp})
+        except Exception:
+            pass
+        if disp in ("none", "interrupt"):
+            self._te.note_speech(True, ev, immediate=True, disposition=disp)
         # typed text is already a complete utterance; end the speech state after the dialogue trigger is consumed (mark_consumed clears it)
 
     def note_voice(self, text: str) -> None:
@@ -245,7 +267,13 @@ class Orchestrator:
 
         The user's rule for voice chat: each VAD segment is fed to the orchestrator's voice path as it arrives, and the loop rotates between chat1/chat2 per segment - so a long utterance split by endpointing lands half on one brain and half on the other, instead of being dropped when a new segment cancels the previous one.
 
-        `no_cancel=True` is the key: a voice segment never cancels an in-flight chat answer. The first half of a long sentence is already being answered when the second half arrives; cancelling it would lose that half (the "只听半句" bug). The segment instead queues behind the busy brain and runs when it frees up. The coord brain's thinking is never touched by voice either.
+        2027-01-02 对话全双工: the transcript is classified by the DuplexCoordinator first:
+          steer -> injected into the running reply (same reply_id, no new turn);
+          interrupt -> live generation + playback cancelled now, spoken segments kept, fresh turn;
+          queue -> pending until the active turn ends (never lost);
+          backchannel -> ignored (resumes playback if a barge had paused it);
+          none -> the utterance starts a fresh turn through the trigger engine (no_cancel: a voice
+                  segment never cancels anything by itself; interrupt handles cancelling explicitly).
 
         The event carries `frame_anchor` (the frame on screen when the user started speaking) so the model can resolve deictic references like "把这个移到右边"."""
         text = (text or "").strip()
@@ -256,7 +284,87 @@ class Orchestrator:
         if anchor:
             data["frame_anchor"] = anchor
         ev = self._tl.append("user_speech", data)
-        self._te.note_speech(True, ev, immediate=True, no_cancel=True)
+        disp = self._duplex.note_utterance(text, kind="final", src="voice", event=ev)
+        try:
+            self._tl.append("note", {"why": f"duplex: {disp} <- (voice) {text[:60]}", "disposition": disp})
+        except Exception:
+            pass
+        if disp in ("none", "interrupt"):
+            self._te.note_speech(True, ev, immediate=True, no_cancel=True, disposition=disp)
+
+    def note_voice_partial(self, text: str) -> str:
+        """Streaming ASR partial (语音层 on_partial): only updates partial_buf + timeline user_speech_partial;
+        never classified, never moves the turn state."""
+        return self._duplex.note_utterance((text or "").strip(), kind="partial", src="voice")
+
+    def _dispatch_drained(self, item: dict) -> None:
+        """A queued utterance left duplex.pending: start it as a fresh turn (same path as a new voice utterance)."""
+        text = str((item or {}).get("text", "") or "").strip()
+        if not text:
+            return
+        data = {"text": text, "source": str((item or {}).get("src") or "voice")}
+        anchor = self._frame_anchor()
+        if anchor:
+            data["frame_anchor"] = anchor
+        ev = self._tl.append("user_speech", data)
+        self._te.note_speech(True, ev, immediate=True, no_cancel=True, disposition="none")
+
+    def _make_duplex_classifier(self):
+        """Optional fast classifier for the uncertain cases (active turn, no rule matched): one tiny
+        request to the 4B engine on :8081, 1.5s timeout, any failure -> None -> the coordinator falls
+        back to queue. Disabled for MockEngine / with LIVELY_DUPLEX_LLM=0."""
+        if os.environ.get("LIVELY_DUPLEX_LLM", "1") == "0":
+            return None
+        if not isinstance(self._engine, BasaltEngine):
+            return None
+        url = os.environ.get("LIVELY_DUPLEX_CLASSIFY_URL", "http://127.0.0.1:8081")
+        try:
+            cls_engine = BasaltEngine(url, timeout=1.5)
+        except Exception:
+            return None
+        sys_prompt = ("你是语音对话的“插话分类器”。助手正在生成或播报回复时，用户说了一句话。"
+                      "只输出一个英文词：steer（对当前回答的补充信息）/ interrupt（打断、纠正或换话题）/ "
+                      "queue（另一句独立的话，等当前回答完再处理）。")
+
+        def classify(text: str, ctx: dict):
+            try:
+                rep = cls_engine.chat(
+                    [{"role": "system", "content": sys_prompt},
+                     {"role": "user", "content": f"当前状态：{ctx.get('phase', 'thinking')}。用户说：{text}\n分类："}],
+                    session="lively-duplex-cls", max_tokens=4, temperature=0.0,
+                    enable_thinking=False)
+                out = (getattr(rep, "text", "") or "").strip().lower()
+                for k in ("steer", "interrupt", "queue"):
+                    if k in out:
+                        return k
+            except Exception:
+                return None
+            return None
+
+        return classify
+
+    def set_tts(self, tts) -> None:
+        """Attach the TTS player to the duplex layer: barge/interrupt stop playback NOW
+        (tts.cancel_current), a resumed playback after backchannel/steer re-speaks segments (tts.say),
+        and tts reports on_spoken(reply_id, idx) when a segment actually starts playing."""
+        if tts is None or self._duplex is None:
+            return
+        if hasattr(tts, "set_on_spoken"):
+            try:
+                tts.set_on_spoken(
+                    lambda meta: self._duplex.on_spoken(str(meta.get("reply_id", "")), int(meta.get("idx", 0))))
+            except Exception:
+                pass
+        try:
+            self._duplex.set_tts(
+                tts.cancel_current,
+                lambda text, rid, idx: tts.say(text, reply_id=rid, idx=idx))
+        except Exception:
+            pass
+
+    @property
+    def duplex(self) -> DuplexCoordinator:
+        return self._duplex
 
     def note_action_result(self, ok: bool, why: str = "", action: str = "") -> None:
         """Feed an action result. Called by the executor after dispatch."""
@@ -478,6 +586,11 @@ class Orchestrator:
     def _loop(self) -> None:
         while self._running:
             try:
+                # 2027-01-02 duplex: when no turn is active, dispatch the next queued utterance
+                try:
+                    self._duplex.tick()
+                except Exception:
+                    pass
                 trigger = self._te.poll()
                 if trigger is not None:
                     if trigger.priority == Priority.USER and self._try_fastpath(trigger):

@@ -22,12 +22,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import socket
 import statistics
 import threading
 import time
+import urllib.error
 import urllib.request
 
 def _tft_driver_holds_mouse() -> bool:
@@ -55,12 +57,50 @@ class _DecideTimeout(Exception):
 SYSTEM = (
     "你是实时视觉操作快环。只看当前这张屏幕截图和目标，立刻输出下一步键鼠动作。"
     "只输出动作码一行，禁止解释、禁止markdown、禁止思考。最多给 2 个连续动作，用英文分号 ; 分隔。"
+    "动作码或 JSON 动作数组完整输出后，立即在末尾追加结束标记 | 并停止；"
+    "标记不是动作，也不要输出其他说明。"
     "动作码（坐标 x,y 为 0~1 小数，最多 2 位小数）："
     "C x y = 左键点击；R x y = 右键点击；M x y = 仅移动鼠标（不点击）；"
     "K 键名 = 按键（如 e / d / f / enter / esc / space / tab，可写 ctrl+s）；"
     "T x1 y1 x2 y2 = 从(x1,y1)拖到(x2,y2)；N = 本步无需操作。"
     "若屏幕上出现符合目标的确认/确定/开始按钮或明确指令目标，优先执行对应点击或按键。"
 )
+
+# 2027-01-02 Phase5：模型按 SYSTEM 约定在完整动作后输出该标记；服务端 stop 也使用它。
+# 若旧引擎不支持 stop 字段，请求会降级为不带 stop，客户端仍可按标记/JSON 闭合/行尾提前结束。
+FASTLOOP_END_MARKER = "|"
+FASTLOOP_WINDOW_S = 60.0
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    """Nearest-rank percentile; deterministic for tiny online windows."""
+    vals = sorted(float(v) for v in values if v is not None)
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return vals[0]
+    idx = max(0, min(len(vals) - 1, math.ceil(q * len(vals)) - 1))
+    return vals[idx]
+
+
+def _sse_data_lines(raw_iter) -> "collections.abc.Iterator[bytes]":
+    """Yield SSE lines from arbitrary byte chunks.
+
+    HTTP response iteration is normally line-oriented, but explicitly buffering
+    bytes keeps a multi-byte UTF-8 character split across two TCP/SSE chunks from
+    being decoded before the complete sequence is available.
+    """
+    buf = b""
+    for chunk in raw_iter:
+        if not chunk:
+            continue
+        buf += bytes(chunk)
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            if line.strip():
+                yield line
+    if buf.strip():
+        yield buf
 
 # ---- Universal local geometric command parser (zero game-specific logic) ----
 # Any software/game understands "click center / click bottom-right / press enter".
@@ -199,17 +239,27 @@ class FastLoop:
             "model": "",               # 指定模型 id；留空则向该引擎 /v1/models 自动解析
         }
         self.running = False
+        # 兼容字段：cycles 仍表示累计终止轮次（成功完成 + 看门狗超时）。
+        # Phase5 起 cycles_per_min 只统计近 60s 内非超时完成轮次；窗口计数见
+        # valid_cycles_in_window，累计有效完成数见 completed_cycles_total。
         self.cycles = 0
+        self.cycles_total = 0
+        self.completed_cycles_total = 0
         self.errors = 0
         self.timeouts = 0
+        self.timeouts_total = 0
         self.last_error = ""
-        self.hist: list[dict] = []   # 最近 300 轮计时
+        self.hist: list[dict] = []   # 最近 300 轮计时（timeout 条目保留，供全量延迟核对）
         self.last_actions: list = []
         self.started_at = 0.0
+        self.started_mono: float | None = None
         # 2026-12-30 ops 计数器（目标指标：Lively 操作上限 >= 3000 次/分钟）：
         # 每个真正下发到板端的 action 计 1 个 op，60s 滑动窗口算 ops_per_min。
         self.ops_total = 0
         self._ops_win: list[tuple[float, int]] = []   # (monotonic_ts, n_ops)
+        # Phase5：有效完成轮与超时轮分别进入 60s 滑动窗口。
+        self._valid_cycle_win: list[tuple[float, float]] = []  # (monotonic_ts, total_ms)
+        self._timeout_win: list[tuple[float, float]] = []     # (monotonic_ts, decision_ms)
 
         # Dual-loop fields: local geometric/reflex path vs async VLM planner path
         self.wake = threading.Event()
@@ -296,13 +346,19 @@ class FastLoop:
             self._stop.clear()
             self.running = True
             self.cycles = 0
+            self.cycles_total = 0
+            self.completed_cycles_total = 0
             self.ops_total = 0
             self._ops_win = []
+            self._valid_cycle_win = []
+            self._timeout_win = []
             self.errors = 0
             self.timeouts = 0
+            self.timeouts_total = 0
             self.last_error = ""
             self.hist = []
             self.started_at = time.time()
+            self.started_mono = time.monotonic()
             self._thread = threading.Thread(target=self._run, name="lively-fastloop", daemon=True)
             self._thread.start()
             if self._thread_reflex is None or not self._thread_reflex.is_alive():
@@ -372,17 +428,63 @@ class FastLoop:
 
     def _ops_per_min_locked(self) -> float:
         now = time.monotonic()
-        w = [x for x in self._ops_win if now - x[0] <= 60.0]
+        w = [x for x in self._ops_win if now - x[0] <= FASTLOOP_WINDOW_S]
         if not w:
             return 0.0
-        span = max(1.0, min(60.0, now - self.started_at)) if self.started_at else 60.0
+        span = self._rate_span_locked(now)
         return round(sum(n for _, n in w) * 60.0 / span, 1)
 
+
+    def _rate_span_locked(self, now: float) -> float:
+        """Partial-window denominator during the first 60s after start.
+
+        Once the loop has run for at least 60s, the sliding window is a full
+        60s. Before that, dividing by elapsed active time avoids startup count
+        being diluted by an artificial fixed 60s denominator.
+        """
+        if not self.started_at or self.started_mono is None:
+            return FASTLOOP_WINDOW_S
+        return max(1.0, min(FASTLOOP_WINDOW_S, now - self.started_mono))
+
+    def _trim_cycle_windows_locked(self, now: float) -> None:
+        cut = now - FASTLOOP_WINDOW_S
+        self._valid_cycle_win = [(t, ms) for t, ms in self._valid_cycle_win if t >= cut]
+        self._timeout_win = [(t, ms) for t, ms in self._timeout_win if t >= cut]
+
+    def _window_rate_locked(self, win: list[tuple[float, float]], now: float) -> float:
+        if not win:
+            return 0.0
+        span = self._rate_span_locked(now)
+        return round(len(win) * 60.0 / span, 1)
+
+    def _record_completed_cycle_locked(self, total_ms: float) -> None:
+        now = time.monotonic()
+        self.completed_cycles_total += 1
+        self._valid_cycle_win.append((now, float(total_ms)))
+        self._trim_cycle_windows_locked(now)
+        if len(self._valid_cycle_win) > 10000:
+            self._valid_cycle_win = self._valid_cycle_win[-10000:]
+
+    def _record_timeout_cycle_locked(self, decision_ms: float) -> None:
+        now = time.monotonic()
+        self._timeout_win.append((now, float(decision_ms)))
+        self._trim_cycle_windows_locked(now)
+        if len(self._timeout_win) > 10000:
+            self._timeout_win = self._timeout_win[-10000:]
+
     def _status_under_lock(self) -> dict:
-        totals = [h["total_ms"] for h in self.hist]
-        decs = [h["decision_ms"] for h in self.hist]
+        now_mono = time.monotonic()
+        self._trim_cycle_windows_locked(now_mono)
+        all_entries = list(self.hist)
+        valid_entries = [h for h in all_entries if not h.get("timeout")]
+        timeout_entries = [h for h in all_entries if h.get("timeout")]
+        totals_all = [float(h["total_ms"]) for h in all_entries if h.get("total_ms") is not None]
+        totals = [float(h["total_ms"]) for h in valid_entries if h.get("total_ms") is not None]
+        decs = [float(h["decision_ms"]) for h in valid_entries if h.get("decision_ms") is not None]
+        timeout_ms = [float(h["decision_ms"]) for h in timeout_entries if h.get("decision_ms") is not None]
         under500 = sum(1 for t in totals if t < 500) / len(totals) if totals else 0.0
-        p95 = statistics.quantiles(totals, n=20)[18] if len(totals) >= 20 else (max(totals) if totals else 0)
+        valid_rate = self._window_rate_locked(self._valid_cycle_win, now_mono)
+        timeout_rate = self._window_rate_locked(self._timeout_win, now_mono)
         return {
             "running": self.running,
             "driver_holds_mouse": _tft_driver_holds_mouse(),
@@ -397,20 +499,39 @@ class FastLoop:
             "goal": self.cfg["goal"][:80],
             "interval_ms": self.cfg["interval_ms"],
             "deadline_ms": self.cfg.get("deadline_ms", 0),
+            # 向后兼容：cycles 仍是累计终止轮次（有效完成 + 超时）。
+            # Phase5 起吞吐使用 cycles_per_min（仅近 60s 非超时完成轮），不要把
+            # cycles/cycles_total 直接当有效吞吐。
             "cycles": self.cycles,
+            "cycles_total": self.cycles_total,
+            "completed_cycles_total": self.completed_cycles_total,
             "errors": self.errors,
             "timeouts": self.timeouts,
+            "timeouts_total": self.timeouts_total,
+            "timeouts_per_min": timeout_rate,
+            "timeout_rate": round((self.timeouts / max(1, self.cycles_total)) * 100.0, 2),
             "last_error": self.last_error[-200:],
             "uptime_s": round(time.time() - self.started_at, 1) if self.started_at else 0,
             "ops_total": self.ops_total,
             "ops_per_min": self._ops_per_min_locked(),
-            # 2026-12-30 10:16 用户口径修正：验收指标是「整条链路延迟算进去后 300 次/分钟」
-            # （= 端到端 200ms/轮），不是 3000 ops/分。cycles_per_min 就是端到端吞吐
-            # （cycles 已含 VLM 决策 + 下发 + 执行耗时，interval_ms 目标节拍内）。
-            "cycles_per_min": round(self.cycles * 60.0 / max(1e-6, time.time() - self.started_at), 1) if self.started_at else 0.0,
-            "n_samples": len(totals),
+            # 2027-01-02 Phase5：近 60s 滑动窗口、非超时完成轮次。启动未满 60s 时
+            # 分母为已运行秒数（最少 1s）；稳态 60s 后分母固定 60s。
+            "cycles_per_min": valid_rate,
+            "valid_cycles_in_window": len(self._valid_cycle_win),
+            "timeouts_in_window": len(self._timeout_win),
+            "cycle_window_s": round(self._rate_span_locked(now_mono), 1),
+            # n_samples 保留为全部最近 hist 条数（含超时）；valid_samples 是新的有效口径。
+            "n_samples": len(totals_all),
+            "valid_samples": len(totals),
             "decision_ms": self._summ(decs),
+            "decision_ms_all": self._summ([float(h["decision_ms"]) for h in all_entries if h.get("decision_ms") is not None]),
+            # total_ms 默认只统计非超时完成轮，避免看门狗超时污染 p50/p95/p99。
             "total_ms": self._summ(totals),
+            "total_ms_all": self._summ(totals_all),
+            "timeout_ms": self._summ(timeout_ms),
+            "p50_total_ms": _percentile(totals, 0.50),
+            "p95_total_ms": _percentile(totals, 0.95),
+            "p99_total_ms": _percentile(totals, 0.99),
             "pct_cycles_under_500ms": round(under500 * 100, 1),
             "last_actions": self.last_actions,
             "local_cmd_ms": self._summ(self.fast_hist),
@@ -434,6 +555,9 @@ class FastLoop:
         return {
             "mean": round(statistics.mean(vals), 1),
             "median": round(statistics.median(vals), 1),
+            "p50": round(_percentile(vals, 0.50) or 0.0, 1),
+            "p95": round(_percentile(vals, 0.95) or 0.0, 1),
+            "p99": round(_percentile(vals, 0.99) or 0.0, 1),
             "max": round(max(vals), 1),
             "last": round(vals[-1], 1),
         }
@@ -653,6 +777,7 @@ class FastLoop:
                 decision_ms = (time.monotonic() - t0) * 1000.0
                 with self._lock:
                     self.timeouts += 1
+                    self.timeouts_total += 1
             except Exception as e:
                 with self._lock:
                     cur_ep = self.plan_epoch
@@ -695,11 +820,15 @@ class FastLoop:
                             self._record_click(norm)
 
             t_exec = time.monotonic()
+            total_ms = (t_exec - t0) * 1000.0
             with self._lock:
                 if stale:
                     if timed_out:
-                        # 超时轮也算一次完整端到端周期（计入 cycles_per_min / total_ms 直方图）
+                        # 超时轮保留在 hist/cycles 累计字段中用于排查，但不计入近 60s
+                        # 有效完成吞吐和默认 p50/p95/p99；超时率由 timeouts_per_min 单列。
                         self.cycles += 1
+                        self.cycles_total += 1
+                        self._record_timeout_cycle_locked(decision_ms)
                         self.hist.append({
                             "t": round(time.time(), 2), "decision_ms": round(decision_ms, 1),
                             "ttft_ms": None, "exec_ms": 0.0, "total_ms": round(decision_ms, 1),
@@ -734,15 +863,18 @@ class FastLoop:
                         self._inject_text = ""
                     self.last_ttft_ms = round(ttft_ms, 1) if ttft_ms is not None else None
                     self.cycles += 1
+                    self.cycles_total += 1
+                    self._record_completed_cycle_locked(total_ms)
                     self.hist.append({
                         "t": round(time.time(), 2),
                         "decision_ms": round(decision_ms, 1),
                         "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
                         "exec_ms": round(exec_ms, 1),
-                        "total_ms": round((t_exec - t0) * 1000.0, 1),
+                        "total_ms": round(total_ms, 1),
                         "n": len(norm),
                         "ok": bool(norm),
                         "suppressed": suppressed,
+                        "timeout": False,
                     })
                     if len(self.hist) > 300:
                         self.hist = self.hist[-300:]
@@ -812,18 +944,22 @@ class FastLoop:
                 {"type": "text", "text": tail_text},
             ]},
         ]
-        body = json.dumps({
+        payload = {
             "model": model, "messages": msgs, "max_tokens": int(cfg["max_tokens"]),
             "temperature": cfg["temperature"], "stream": True,
             "session": "lively-fastloop",
             "chat_template_kwargs": {"enable_thinking": False},
-        }).encode("utf-8")
-        req = urllib.request.Request(self._url + "/v1/chat/completions", data=body, headers={
+            # 与 SYSTEM 末尾约定一致；不支持 stop 的旧引擎会在首次 400 后降级。
+            "stop": [FASTLOOP_END_MARKER],
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
             "Content-Type": "application/json",
             "x-session-id": "lively-fastloop",
             "x-session-conversations": "1",
             "x-priority": "fast",
-        })
+        }
+        req = urllib.request.Request(self._url + "/v1/chat/completions", data=body, headers=headers)
         t0 = time.monotonic()
         ttft = None
         parts: list[str] = []
@@ -833,12 +969,26 @@ class FastLoop:
         _dl = float(cfg.get("deadline_ms") or 0)
         _sock_to = (_dl / 1000.0) if _dl > 0 else 12.0
         try:
-            resp = urllib.request.urlopen(req, timeout=_sock_to)
+            try:
+                resp = urllib.request.urlopen(req, timeout=_sock_to)
+            except urllib.error.HTTPError as he:
+                # 兼容未实现 OpenAI stop 的旧 Basalt/llama.cpp 构建：去掉该可选字段重试一次。
+                err_body = b""
+                try:
+                    err_body = he.read() or b""
+                except Exception:
+                    pass
+                if he.code != 400 or b"stop" not in err_body.lower():
+                    raise
+                payload.pop("stop", None)
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                req = urllib.request.Request(self._url + "/v1/chat/completions", data=body, headers=headers)
+                resp = urllib.request.urlopen(req, timeout=_sock_to)
             with self._resp_lock:
                 self._cur_resp = resp
             if ep is not None and (self._stop.is_set() or self.plan_epoch != ep):
                 raise _StalePlan()
-            for raw in resp:
+            for raw in _sse_data_lines(resp):
                 if ep is not None and (self._stop.is_set() or self.plan_epoch != ep):
                     raise _StalePlan()
                 line = raw.decode("utf-8", "replace").strip()
@@ -858,6 +1008,12 @@ class FastLoop:
                     if ttft is None:
                         ttft = (time.monotonic() - t0) * 1000.0
                     parts.append(c)
+                    # Phase5 早停：完整 JSON/DSL 动作（或明确结束标记/行尾）到达后，
+                    # 立即关闭响应，不再等待剩余 SSE chunk 与 [DONE]。
+                    if self._is_complete_action_output("".join(parts), cfg.get("max_actions")):
+                        break
+                # 某些服务会在最后一个 content chunk 同时给 finish_reason；
+                # 这里不额外改变原有 [DONE] 处理，finish_reason 后仍由 finally 关闭。
         except _StalePlan:
             raise
         except Exception as e:
@@ -921,6 +1077,75 @@ class FastLoop:
             if len(out) >= 3:
                 break
         return out
+
+    @staticmethod
+    def _count_complete_action_codes(text: str) -> int:
+        """Count parseable DSL/JSON actions, including explicit no-op N.
+
+        ``_normalize`` intentionally drops ``N`` because it has no board side
+        effect, but a completed N round is still a valid model decision and may
+        justify early stream closure.
+        """
+        s = (text or "").strip()
+        if not s:
+            return 0
+        s = re.sub(r"^```(?:json)?|```$", "", s, flags=re.M).strip()
+        try:
+            parsed = FastLoop._parse(s)
+        except Exception:
+            parsed = []
+        count = len(FastLoop._normalize(parsed, 12))
+        for a in parsed if isinstance(parsed, list) else []:
+            if isinstance(a, dict):
+                name = str(a.get("action") or a.get("op") or "").strip().lower()
+                if name in ("n", "none"):
+                    count += 1
+        # N is filtered by _parse_dsl; count its explicit DSL token separately.
+        count += len(re.findall(
+            r"(?:^|[;\n；])\s*(?:n|none)(?:\s*(?:[;\n；]|$))",
+            s, flags=re.IGNORECASE,
+        ))
+        return count
+
+    @staticmethod
+    def _is_complete_action_output(text: str, max_actions: int = 3) -> bool:
+        """True when a streaming delta sequence contains a safe complete output.
+
+        Safety rule for multi-action DSL: a bare coordinate can be followed by
+        ``;`` and another action.  We therefore early-close on an unambiguous
+        terminal line/marker, a closed JSON value, or when the model has reached
+        the configured action cap.  A single-action cap (``max_actions=1``) is
+        immediately complete once its required fields are parseable.
+        """
+        s = (text or "").strip()
+        if not s:
+            return False
+        if FastLoop._count_complete_action_codes(s) <= 0:
+            return False
+
+        # Explicit final line break / end marker / terminal punctuation.
+        if re.search(r"(?:\r\n|\r|\n|[。！？!?|])\s*$", s):
+            return True
+
+        # A closed JSON object/array is structurally unambiguous.  Allow only
+        # code-fence/whitespace/end-marker trailing noise.
+        cleaned = re.sub(r"^```(?:json)?|```$", "", s, flags=re.M).strip()
+        cleaned = cleaned.rstrip(FASTLOOP_END_MARKER).strip()
+        if cleaned[:1] in ("[", "{"):
+            try:
+                decoder = json.JSONDecoder()
+                _value, end = decoder.raw_decode(cleaned)
+                tail = cleaned[end:].strip()
+                if not tail or re.fullmatch(r"[|`\s]*", tail):
+                    return True
+            except Exception:
+                pass
+
+        try:
+            cap = max(1, min(int(max_actions or 3), 2))  # SYSTEM prompt currently allows 2.
+        except Exception:
+            cap = 2
+        return FastLoop._count_complete_action_codes(s) >= cap
 
     @staticmethod
     def _parse(txt: str) -> list:

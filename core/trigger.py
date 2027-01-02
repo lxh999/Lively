@@ -95,6 +95,10 @@ class Trigger:
     # first half is already being answered, and cancelling it would lose that half. The segment
     # instead queues behind the busy brain and runs when it frees up.
     no_cancel: bool = False
+    # 2027-01-02 duplex: disposition decided by DuplexCoordinator.note_utterance for this utterance
+    # ("none" = fresh turn, "interrupt" = preempt the in-flight turn and start a fresh one, ...).
+    # None = legacy path (typed text / direct note_speech callers): unchanged behaviour.
+    disposition: str | None = None
 
 
 class TriggerEngine:
@@ -145,10 +149,11 @@ class TriggerEngine:
         self._last_heartbeat = time.monotonic()
         self._pending_user: Event | None = None
         self._pending_no_cancel = False  # the pending USER trigger must not cancel an in-flight answer
+        self._pending_disposition: str | None = None  # duplex disposition for the pending USER trigger
         # Utterances that arrived while one was already pending (two voice segments within one
         # poll tick, or a typed message right after speech). They queue here instead of being
         # dropped, so every utterance reaches a chat brain - the "只听半句" fix at the trigger layer.
-        self._queued_user: list[tuple[Event, bool]] = []
+        self._queued_user: list[tuple[Event, bool, str | None]] = []
         # consecutive heartbeats that produced no real event (user/action/screen change).
         # The coord brain otherwise loops forever on "nothing happened, what should the
         # team do?" burning engine slots; after the limit we stop patrolling until a
@@ -173,7 +178,7 @@ class TriggerEngine:
                 self._idle_heartbeats = 0  # real event: resume patrolling
 
     def note_speech(self, speaking: bool, event: Event | None = None, *, immediate: bool = False,
-                    no_cancel: bool = False) -> None:
+                    no_cancel: bool = False, disposition: str | None = None) -> None:
         """The user started/stopped speaking. `event` is typically a user_speech event.
 
         `immediate=True` (typed text or a finished ASR transcript) skips the
@@ -181,6 +186,8 @@ class TriggerEngine:
 
         `no_cancel=True` marks the trigger as non-preempting (the voice path sets it): the new
         segment queues behind a busy chat brain instead of cancelling its in-flight answer.
+
+        `disposition` (2027-01-02 duplex) is passed through to the Trigger the router consumes.
         """
         with self._lock:
             now = time.monotonic()
@@ -189,15 +196,17 @@ class TriggerEngine:
                     self._speech_start = now - (self._speech_min if immediate else 0.0)
                     self._pending_user = event
                     self._pending_no_cancel = no_cancel
+                    self._pending_disposition = disposition
                     self._idle_heartbeats = 0  # real event: resume patrolling
                 elif event is not None:
                     # another utterance arrived while one is already pending: queue it instead of
                     # dropping it, so consecutive voice segments / rapid typed messages all get answered.
-                    self._queued_user.append((event, no_cancel))
+                    self._queued_user.append((event, no_cancel, disposition))
             else:
                 self._speech_start = None
                 self._pending_user = None
                 self._pending_no_cancel = False
+                self._pending_disposition = None
 
     def note_action_result(self, event: Event) -> None:
         """An action result arrived. If it looks failed, mark execution for correction."""
@@ -243,21 +252,24 @@ class TriggerEngine:
                     reason="user is speaking",
                     events=[self._pending_user] if self._pending_user else [],
                     no_cancel=self._pending_no_cancel,
+                    disposition=self._pending_disposition,
                 )
 
             # 1b. A queued utterance whose speech state was already cleared (the previous one was
             #     consumed): re-arm it so it still gets answered instead of being stranded.
             if self._queued_user and self._speech_start is None:
-                ev, nc = self._queued_user.pop(0)
+                ev, nc, disp = self._queued_user.pop(0)
                 self._speech_start = now - (self._speech_min if nc else 0.0)
                 self._pending_user = ev
                 self._pending_no_cancel = nc
+                self._pending_disposition = disp
                 return Trigger(
                     priority=Priority.USER,
                     branch=BRANCH_BY_PRIORITY[Priority.USER],
                     reason="user is speaking",
                     events=[ev],
                     no_cancel=nc,
+                    disposition=disp,
                 )
 
             # 2. ACTION: a recent action failed -> wake execution to correct
@@ -323,6 +335,7 @@ class TriggerEngine:
                 self._speech_start = None
                 self._pending_user = None
                 self._pending_no_cancel = False
+                self._pending_disposition = None
                 # queued utterances survive: poll() re-arms the next one on the following tick.
 
     @property

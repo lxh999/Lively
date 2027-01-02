@@ -2,7 +2,9 @@
 
 > 本地实时桌面助手：让 AI **边对话、边看屏幕、边动手** —— **双模型（35B 慢脑 + 4B 快脑）** + 双环快环架构，全链路（感知抓屏→4B 推理→冷却→HTTP 下发）中位 **256.6ms**（35B 空闲，100% <500ms）/ **480.1ms**（35B 双并发满载）。
 >
-> 本项目基于 basalt 引擎分支 [`lxh999/basalt-live-routes`](https://github.com/lxh999/basalt/tree/lxh999/basalt-live-routes) 开发（本地视觉大模型推理引擎，负责 live 路由与图像注入）。
+> **2027-01-02 起支持真全双工**：语音层 AEC 常开麦 + 插话 <150ms 停播、对话层四分类回合状态机（steer / interrupt / queue / backchannel）、思考层 live 注入 steering + 可取消生成（`/v1/live/start` 透传 `max_tokens`/`enable_thinking`/`reasoning_effort`）。
+>
+> 本项目基于 basalt 引擎分支 [`lxh999/basalt-live-routes`](https://github.com/lxh999/basalt/tree/lxh999/basalt-live-routes) 开发（本地视觉大模型推理引擎，负责 live 路由与图像注入）。端游（云顶之弈 PC）感知与操作新驱动见 [`tft_pc_agent/`](tft_pc_agent/ARCH.md)。
 
 Lively 是一个专门服务于本地大模型的自动化助手：它通过对话控制台与用户自然语言交互，用本地视觉大模型（VLM）感知屏幕并做决策，再通过 USB HID 硬件注入把键鼠动作落到真实屏幕上。核心设计是**战略与执行物理隔离**：
 - **慢脑（35B）**：在 DSH 里负责对话、理解意图、制定阵容与经济策略，通过 `lively_play` 下发目标（goal）和策略（policy），不循环微操鼠标。
@@ -73,6 +75,53 @@ Lively 是一个专门服务于本地大模型的自动化助手：它通过对�
 防连点与急停：
 - **同位置点击冷却**（`CLICK_COOLDOWN_S = 1.2`、容差 `0.03`）：静态画面下 4B 容易输出 `C/N` 交替（点一下、等、再点同位置），看起来像双击「开始游戏」。冷却窗口内的近点重复点击直接跳过，并在反馈里提示模型「同位置冷却中，已跳过」；移动、按键、拖拽不受影响。
 - **estop 与 stop 分离**：`estop` 立即 `plan_epoch+1` 作废旧计划、清空待处理队列并 `_abort_inflight()` 掐断在途 HTTP 推理；`stop` 停循环。`lively_play_stop` 先 `estop` 再 `stop`。
+
+---
+
+## 真全双工（2027-01-02 核心升级）
+
+> 验收报告与完整实测矩阵：**[docs/DUPLEX-ARCHITECTURE.md](docs/DUPLEX-ARCHITECTURE.md)**；basalt 服务端 live 透传改动：**[docs/basalt-live-passthrough.md](docs/basalt-live-passthrough.md)**。
+
+此前 Lively 是「半双工 + 抢话缓冲」：TTS 播报期间 `MicListener` 直接跳过 VAD（不拾音），用户插话只会进 400 帧（≈12s）缓冲、播完再整段转写；大脑侧语音一律 `no_cancel=True`，生成中既不能并入新条件、也不能取消。2027-01-02 按 P0（引擎句柄）→ P1（对话层）→ P2（语音层）三层改造后，三层同时成立：
+
+| 层 | 解决的问题 | 实现 |
+|---|---|---|
+| **语音层** 全双工 | 播报中仍能听见用户、不把自己声音当用户、插话立刻闭嘴 | `core/aec.py` 纯 NumPy 块频域 NLMS 回声消除（参考信号从 `tts2` 播放 PCM tee 出来，16k 对齐）+ `D:\Skydive\voice.py` `MicListener` 全双工（`aec`、`on_barge_signal`、`on_partial`、**回声尾巴守卫**）+ `core/voice_chat.py` 接线（AEC 不可用时自动回落半双工） |
+| **对话层** 全双工 | 任意时刻的话进入同一回合状态机，不丢、不劈半、分段播报 | `core/duplex.py`：`TurnState` + `DuplexCoordinator`，规则四分类 steer / interrupt / queue / backchannel（拿不准可调 4B 细分，异常回落 queue）；`workers/router/trigger/orchestrator/tts2/main` 接线；同一回合只在一个脑里跑，`reply_segment` 按句流式播报，interrupt 保留已播段并带「已说到…」上下文开新回合，queue 进 pending 必达 |
+| **思考层** 全双工 | 生成中能并入新条件（不重跑）、能立刻取消、token 增量可消费 | `core/engine.py`：`LiveHandle`、`live_start → LiveHandle`、`live_post_frame → bool`、`cancel_live`（覆盖 `cancel(scope)`）；`/v1/live/start` 透传 `max_tokens` / `enable_thinking` / `reasoning_effort`（basalt live 路径修复了 `max_new` 写死 512、`finish` 恒为 length、`reasoning_tokens` 恒 0，并在思考预算用尽时于干净点写 `</think>` 续写答案）；客户端 `_ThinkStripper` 流式剔除 steer 后泄漏的 `<think>…</think>` |
+
+**时序（播到第 2 句时用户说「停，改成…」）**：麦克风常开 → AEC 减掉正在播的 TTS → 残余能量过门控判定 barge → `tts.cancel_current()`（20ms 块粒度）→ 流式 partial 只更新残句缓冲 → VAD 判停出 final → `DuplexCoordinator` 判 interrupt → `engine.cancel_live()` → 已播段写 `reply_segment{final, spoken}`、`duplex_interrupt{…, spoken}` → 新回合 live 流式出句；若判 steer → `live_post_frame("[用户补充] …")` 并入当前 pass，同一 `reply_id` 不重跑。
+
+**实测（2027-01-02）**：
+
+| 验收点 | 目标 | 实测 |
+|---|---|---|
+| barge → TTS 停播 | <150ms | `duplex.on_barge → tts.cancel_current` **0.02 ms**；`_test_duplex_voice` 0.02 ms |
+| `cancel_live` 服务端停止 | 立刻 | 真 35B：done **10.9 / 30.1 ms**，`finish=cancelled`，text 冻结不再增长 |
+| interrupt | 旧回合立停、新回合接得上 | 真 Orchestrator e2e：旧 `reply` **23–48.8 ms** 内 aborted 并保留已播段；新回合 `first_token_ms` 602–899 ms |
+| steer | 同 `reply_id`、不重跑、注入生效 | 真 35B：`reply_id` 不变、`live_post_frame=True`、first_token 777–1140 ms，模型按补充改口 |
+| 丢话 | 0 | queue → pending，回合结束自动派发；busy 且带 disposition → `_defer_to_duplex` requeue（单测 + e2e queue 通过） |
+| AEC（合成声学闭环） | 残余 ≤0.30、双讲保留 ≥0.6 | 残余/混合能量 **0.0884**、ERLE **10.51 dB**、双讲近端保留 **0.915**、100 块 **18 ms**；真 AEC×tts2 tee×MicListener：仅回声播报 4.6s → **0 条用户句子 / 0 次 barge**，双讲 → barge 1 次 + 近端句 0.78s 送达 |
+| 真 35B thinking 开/关 | content 不被思考挤成 0 | 思考开：`finish=stop`、content 32 字不含 `<think>`、reasoning 36 字分流、首 content 1.368s；思考关：`finish=stop`、首 content 0.268s |
+| 打包版 `Lively.exe` 冒烟 | `reply_segment → reply → idle` | `POST /talk`：`reply_segment` 2 条 → `reply{first_token_ms:472}` → `duplex_state idle`，无 fallback / aborted / think 泄漏 |
+
+**新增时间轴事件**（`GET /events` SSE / `timeline.jsonl`）：`user_speech_partial`、`reply_segment{reply_id, idx, text, final}`、`duplex_state{phase, reply_id, turn_id, …}`、`duplex_barge{t, reply_id, at_seg}`、`duplex_interrupt{reply_id, at_seg, spoken, spoken_text}`；`reply` 终态新增 `reply_id / aborted / spoken_segments / fallback`。`/events` 的 `status.voicechat` 新增 `aec`、`duplex_mode`（`full`/`half`）、`last_partial` 与 `duplex` 快照。
+
+---
+
+## 端游感知与页面判别（tft_pc_agent，2027-01-02）
+
+`tft_pc_agent/` 是替代旧 `driver_v3.py` 的云顶之弈 PC 新驱动（AlphaJCC 端游架构；模块契约见 [tft_pc_agent/ARCH.md](tft_pc_agent/ARCH.md)，各阶段报告在 `tft_pc_agent/reports/`）。主循环 `main.Agent.tick()` 每拍：`StateTracker.verify_and_sync` → `ReceiptExecutor.poll` → `Policy.decide` → 归一化 `Action` → 每拍最多 1 个物理动作下发，有在途动作只对账不下发。运行模式 `dry`（零 I/O）/ `shadow`（真抓帧真感知、不发送）/ `live`（需 `allow_live=True` + occupancy 权重）；安全门：`combat` 只放行捡球、`unknown` 不下发、满席拦截、未知装备不穿。
+
+| 能力 | 当前结果（2027-01-02 离线实测） |
+|---|---|
+| 页面阶段分类 `page_classifier.py` | 输出 `settlement / prep / combat / augment / carousel / loading / unknown`。有标 40 帧（39 代表帧 + 1 张用户提供的结算页）：主口径 **33/40 = 0.825**，剔除海克斯余波帧严格口径 **33/37 = 0.892**；`settlement` P/R/F1 = **1.000**（1/1 命中），236 张实盘局内帧 **0 误报**；弱点：prep 精确率 0.455、augment 召回 0.400、结算页泛化样本仅 1 张 |
+| 离线感知地基（Phase 1） | 端游布局单一坐标源（逻辑 1280×720）+ RapidOCR 读数（商店/金币/等级/血量/阶段）+ 官方装备图标模板库 95 模板（88 alt-only）；`runs/eval_phase1` 门禁通过 |
+| 识别与账本（Phase 2） | 实盘采帧 236 帧（2560×1440）→ 236/236 帧结构标注、**12,272 框**（board 6,608 / bench 2,124 / item 2,360 / shop 1,180）；英雄数据 26 → **1,238 张 / 52 类**（人工 532 + OCR 弱标 706，伪标签 0，train/val 同组泄漏 0）；CPU 弱监督训练：备战占用 val acc **0.9259** / F1 **0.9268**；英雄分类交集验证 267 张/42 类 top1 **0.2285** / top3 0.3745；双门限 `calibrated=false`（体系真值仅 5 条，`0.86/0.40` 仍是占位） |
+| 快环（Phase 5） | 非对局静态 6 档 **514–564 cycles/min**（≥300 轮/分门槛全过）；流式早停 + `cycles_per_min` 滑窗统计 |
+| 离线测试 | `tft_pc_agent/tests` 69/69 通过（页面分类 10 例、实盘标注 8 例、离线主循环/状态机/执行器/策略等）；核心全双工单测 `tests/_test_duplex.py`、`_test_live_cancel.py`、`_test_aec*.py`、`_test_duplex_voice.py` 全过（见 `docs/DUPLEX-ARCHITECTURE.md` §4） |
+
+**未过门禁 / 限制**：occupancy YOLO 与英雄分类权重未达生产门禁（英雄 top1 0.229 不能当备战识别率；棋盘占用缺逐格真值不报准确率）；`carousel` 未实现；结算页只覆盖 1 张样本（顶部「第X名」小 ROI 本次 OCR 未读出，靠结构 + 「再玩一次」按钮兜底）；数据目录 `tft_pc_agent/data/` 与 `runs/` 体积大（约 390MB，含游戏截图与模型产物），已 `.gitignore` 不入库，仅代码/工具/报告入库。
 
 ---
 
@@ -195,6 +244,8 @@ ScreenPerception（dxcam 30fps 真抓屏）
 | 35B 慢脑引擎（:8080）    | `bin/basalt.exe`，双槽 512K 上下文，负责战略推理 |
 | 4B 快脑引擎（:8081）     | `bin-4b/basalt.exe`（含 `qwen35`），单槽 8K 上下文，专供 FastLoop |
 | 开发板桥（`board/tft_bridge.py`） | USB HID 键鼠注入，20ms 轮询消费指令，v2 SCALE=1.5 相对位移记账 |
+| 语音服务（:5000 / :5001） | AstraTTS-next 流式合成（参考信号回传给 AEC）/ `asr_server2.py` sherpa-onnx ASR（Paraformer int8 + SenseVoice + whisper-small） |
+| 端游新驱动（`tft_pc_agent/`） | 云顶之弈 PC 感知（布局/OCR/图标模板/YOLO 封装）、页面阶段分类 `page_classifier.py`、单位账本 `state_tracker.py`、策略 `policy.py`、执行器 `executor.py`、主循环 `main.py`（dry / shadow / live） |
 
 ### Lively core/ 模块
 
@@ -206,15 +257,18 @@ ScreenPerception（dxcam 30fps 真抓屏）
 | `vision_bridge.py`                              | 帧编码 JPEG、source/image 序列                          |
 | `video_stream.py`                               | NVENC H.264 连续编码 → mp4 环形缓冲（模型 video 模态）          |
 | `stream_sampler.py`                             | **通用降重采样**：5FPS 上限 + 8×4 网格帧差 + 历史窗口裁剪（0.5ms/帧）   |
-| `engine.py`                                     | 引擎客户端：live 路由、图像注入                                |
-| `workers.py`                                    | 主脑/工人/协调器：历史压缩触发比控制                               |
+| `engine.py`                                     | 引擎客户端：live 路由、图像/帧注入、`LiveHandle`（`live_start` / `cancel_live` / `live_post_frame→bool` / 增量 token）、`/v1/live/start` 透传 `max_tokens`/`enable_thinking`/`reasoning_effort` |
+| `workers.py`                                    | 主脑/工人/协调器：ChatBrainWorker live 流式回合（按句 `reply_segment`、steer 注入、interrupt 中止、`_ThinkStripper`、无内容回落 `chat_stream`）、历史压缩触发比控制 |
+| `duplex.py`                                     | **真全双工对话层**：`TurnState` + `DuplexCoordinator`（规则四分类 steer/interrupt/queue/backchannel、pending 不丢、barge、interrupt 保留已播段、分段回复、`on_spoken`） |
+| `aec.py`                                        | **回声消除**：纯 NumPy 块频域 NLMS + 延迟估计 + 双讲保护 + fail-open 自检（供语音层全双工使用） |
 | `fast_loop.py`                                  | **快环核心**：动作码 DSL、L0 反射调度、VLM 规划、`basalt_url` 运行时切换、点击冷却、estop/abort、同手仲裁   |
 | `reflex.py`                                     | **L0 ROI 视觉反射引擎**：`present`（模板出现触发一次）/ `change`（区域变化触发），纯本地零 token |
 | `executor_desktop.py`                           | 桌面执行器 + 板子桥（`_board_probe_alive` 写成功即判活、消费确认窗口 ≤0.4s、轮询上限 1.5s） |
-| `orchestrator.py` / `router.py` / `fastpath.py` | 编排/路由/快速通道（`coord_standby` 默认开启，coord 分支交快环）                                        |
-| `timeline.py`                                   | 时间轴记录（timeline.jsonl）                             |
-| `trigger.py`                                    | 屏幕变化触发器（diff ≥ 0.05 唤醒决策）                         |
-| `voice_chat.py` / `tts2.py`                     | 语音对话（自适应 VAD 门限 + barge 计数修正）/ 合成                                           |
+| `orchestrator.py` / `router.py` / `fastpath.py` | 编排/路由/快速通道（`coord_standby` 默认开启，coord 分支交快环；`disposition` 派发：steer 注入 / interrupt 取消重派 / queue 进 pending 不丢）                                        |
+| `timeline.py`                                   | 时间轴记录（timeline.jsonl，含 `reply_segment` / `duplex_*` / `user_speech_partial`）                             |
+| `trigger.py`                                    | 屏幕变化触发器（diff ≥ 0.05 唤醒决策）；`Trigger.disposition` 透传 |
+| `voice_chat.py` / `tts2.py`                     | 全双工语音对话（AEC 常开麦 + partial + barge 即时停播；AEC 不可用自动回落半双工）/ 合成（播放参考信号 tee、`say(text, reply_id, idx)`、`on_spoken`） |
+| `voice.py` / `asr.py` / `config.py` / `asr_server2.py` | `D:\Skydive` 语音层快照（MicListener 全双工 + 回声尾巴守卫、RemoteASR、配置、:5001 ASR 服务 Paraformer/SenseVoice/whisper）；运行时从 `D:\Skydive` 加载，仓库内为参考镜像 |
 | `agent_tools.py`                                | 对话控制台侧工具定义（lively_see / lively_act）               |
 
 ### dsh-plugin/lively-timeline/ 安装
@@ -239,7 +293,9 @@ ScreenPerception（dxcam 30fps 真抓屏）
 | `/frame`               | GET      | 当前屏幕帧（JPEG）                              |
 | `/act`                 | POST     | 执行动作批次（分批直发，`verify:true` 可整批确认）         |
 | `/events` `/broadcast` | GET/POST | SSE 事件流                                  |
-| `/talk` `/voicechat`   | POST     | 对话/语音通道                                  |
+| `/talk` `/voicechat`   | POST     | 对话/语音通道（`/talk` 文字 → USER 回合；`/voicechat` 开/关全双工语音会话） |
+
+`/events` 的 SSE 事件除原有 `reply` / `thought` / `user_speech` / `action` 等，2027-01-02 起新增 `reply_segment`、`duplex_state`、`duplex_barge`、`duplex_interrupt`、`user_speech_partial`；`status.voicechat` 带 `aec`（是否启用 AEC）、`duplex_mode`（`full`/`half`）、`last_partial`、`duplex{phase, …}` 快照，便于验收与排障。
 | `/fastloop`            | GET/POST | **快环控制**（op=start/stop/config/say/submit/estop/reflex_add/reflex_remove/reflex_clear/reflex） |
 
 ### /act 动作格式
@@ -353,6 +409,42 @@ PC 写入指令文件 `tft_cmd.txt`，板端 `tft_bridge.py` 20ms 轮询消费�
 
 > 注意：启动脚本默认会停掉占用 :8080 / :8081 的旧引擎进程；与其他服务共用显卡或端口时请手动管理。
 
+### 语音 / 全双工服务
+
+真全双工语音会话需要本机两个服务（`voice_chat.py` 会自动拉起，也可手动启动）：
+- **TTS**：AstraTTS-next `D:\AstraTTS-next\astra-server.exe`，`127.0.0.1:5000`（流式 `POST /api/tts/predict-stream`）
+- **ASR**：`python D:\Skydive\asr_server2.py`，`127.0.0.1:5001`（sherpa-onnx Paraformer int8 主解 + SenseVoice 第二意见 + whisper-small 兜底）
+- 相关环境变量：`LIVELY_TTS_URL` / `LIVELY_BASALT_URL`；`LIVELY_DUPLEX_LLM=0` 可关闭 4B 语义细分（默认开）、`LIVELY_DUPLEX_CLASSIFY_URL` 指定 4B 分类端点（默认 `http://127.0.0.1:8081`）
+- AEC 为纯 NumPy 实现、无额外二进制依赖；物理声卡播放延迟若明显大于 350ms，可调大 `core/aec.py` 的 `max_delay_ms`
+
+### 测试
+
+```bash
+# 核心单测（cwd=Lively/core 或 tests/，按各自 _test_*.py 的路径假设运行；全双工相关）
+python core/_test_duplex.py          # 四分类 / 协调器 / e2e steer·interrupt·queue / think stripper
+python core/_test_live_cancel.py     # LiveHandle：cancel / post_frame bool / 增量 delta
+python core/_test_aec.py             # AEC 合成验收（残余比 / ERLE / 双讲保留 / 耗时）
+python core/_test_duplex_voice.py    # 语音层全双工 / partial / barge / 半双工回退
+python core/_test_aec_integration.py # 真 AEC × tts2 tee × MicListener 联测
+# 云顶端游新驱动（需 D:\DSH\tmp\p2venv 环境）
+python -m unittest discover -s tft_pc_agent/tests
+```
+
+---
+
+## 仓库结构
+
+```
+core/            Lively 主程序（:5003 API bridge、双模型编排、快环、全双工对话层 duplex.py、语音层接线、AEC）
+tests/           回归/单测（core/_test_*.py 的镜像 + tests/bench_fullchain.py 全链路基准）
+docs/            架构与验收文档（DUAL-MODEL-ARCHITECTURE.md、DUPLEX-ARCHITECTURE.md、basalt-live-passthrough.md、benchmarks/）
+tft_pc_agent/    云顶之弈 PC 新驱动：感知（layout/ocr/items/vision_*）、页面分类 page_classifier.py、账本 state_tracker、策略 policy、执行器 executor、主循环 main + tools/ + tests/ + reports/
+dsh-plugin/      DSH 对话控制台插件 lively-timeline（lively_play 等工具 + 插话旁路）
+board/           USB HID 板端桥 tft_bridge.py
+CHANGELOG.md     变更日志（按日期，最近：2027-01-02 真全双工 + basalt live 透传）
+START-LIVELY.cmd 一键启动脚本（顺序起 4B→35B→Lively→板桥→DSH）
+```
+
 ---
 
 ## 已知限制
@@ -364,6 +456,10 @@ PC 写入指令文件 `tft_cmd.txt`，板端 `tft_bridge.py` 20ms 轮询消费�
 5. **板端 `bridge_log.txt` 体积**：板子 HTTP 读文件接口只返回开头约 2.9MB；日志写满后按「读日志行数增长」判断消费会失效。请定期在板端清空/轮转日志（新探测逻辑已不再依赖它判活）。
 6. **单卡算力争抢与真实周期上限（12-29 全链路实测）**：双模型分引擎只隔离了 KV 缓存，没有隔离 GPU 算力。当 35B 处于连续长思考高负载时，快环全链路中位从 257ms 升到 480ms（p95 603ms，<500ms 占 63.2%）；150ms 的 `interval_ms` 是下限目标，实际周期受推理耗时约束（空闲约 288ms/轮，慢脑满载约 515ms/轮）。显存峰值 15,428 MiB，16GB 卡上余量不足 1GB，不宜再给慢脑塞超大尺寸图片或叠第三个模型。
 7. **长会话上下文膨胀与板端并发**：慢脑会话过长会拖慢 prefill，实时操作一律交快环；同一时刻只让一个驱动写板子指令文件；换分辨率/DPI 必须重校 `SCALE`；避免重复启动多个 Lively 实例。
+8. **真全双工的真机声学验收未做**：AEC 与语音层用合成声学闭环验证（残余比 0.088 / ERLE 10.5 dB / 双讲保留 0.915；真 AEC×tts2 tee×MicListener 仅回声 0 句 0 barge），**真麦克风 + 真喇叭 + 真 TTS/ASR 服务（:5000/:5001）的现场端到端验收尚未执行**（35B 占显存 15.4/16.3GB，测试时未启动语音服务以防 OOM）。
+9. **4B 语义细分分类器未连真机**：`DuplexCoordinator` 的规则四分类已全测；4B 语义细分在 `:8081` 未监听或超时（1.5s）时自动回落规则结果 → queue。
+10. **思考层抢占粒度是 verify window 级**：现有 basalt 引擎 STOP / 注入在 verify window 之间生效（35B `spec=8`+MTP≈≤9 token/窗，约 0.1–0.2s；4B `spec=4`≈5 token/窗），未改 C++ `decode_loop.hpp` 做逐 token 抢占（收益上限仅省当前窗口剩余 token，后置）。
+11. **tft_pc_agent 门禁未全过**：occupancy YOLO 与英雄分类权重未达生产门禁（英雄分类交集验证 top1 0.2285 / top3 0.3745；棋盘占用缺逐格真值不报准确率；`calibrated=false`，双门限 `0.86/0.40` 仍是未标定占位）；`carousel` 未实现；结算页泛化样本仅 1 张；坐标与标注基于 1280×720 逻辑坐标 / 2560×1440 采帧。
 
 ---
 

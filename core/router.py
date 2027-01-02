@@ -65,6 +65,34 @@ class Router:
         # the OTHER brain, so a long speech split by VAD endpointing lands half on chat1 and
         # half on chat2 (the user's rule). Deterministic alternation, not busy-luck.
         self._chat_turn = -1
+        # 2027-01-02 duplex: optional DuplexCoordinator. When attached, triggers carrying a
+        # `disposition` are never dropped on a busy branch (they park in duplex.pending) and
+        # disposition="interrupt" preempts the target branch.
+        self._duplex = None
+
+    def attach_duplex(self, duplex) -> None:
+        self._duplex = duplex
+
+    @staticmethod
+    def _trigger_text(trigger: Trigger) -> str:
+        ev = next((e for e in (trigger.events or []) if e.kind == "user_speech"), None)
+        if ev is not None:
+            return str(ev.data.get("text", "") or "")
+        return str(getattr(trigger, "task", "") or "")
+
+    def _defer_to_duplex(self, trigger: Trigger) -> bool:
+        """Park an utterance that could not start now in the coordinator's pending queue (never drop)."""
+        if self._duplex is None:
+            return False
+        text = self._trigger_text(trigger).strip()
+        if not text:
+            return False
+        try:
+            if hasattr(self._duplex, "requeue"):
+                return bool(self._duplex.requeue(text, src="voice"))
+            return bool(self._duplex.queue(text, src="voice"))
+        except Exception:
+            return False
 
     def register(self, name: str, worker: Callable[[Trigger, Timeline], None], *, session_id: str | None = None) -> None:
         """Register a branch with its worker function. `session_id` defaults to the branch name."""
@@ -85,19 +113,26 @@ class Router:
         A busy worker slot keeps its directive - no stealing.
         """
         branch_name = trigger.branch
+        disp = getattr(trigger, "disposition", None)
         # USER preemption: the new utterance changes the condition of whatever is in flight. When the
         # target branch has an in-flight LIVE session, inject the utterance into it instead of cancelling:
         # the engine stops the pass, appends the new condition after the tokens written so far, and the
         # reply continues - the model's next action bends to the changed condition, it is not restarted
         # ("改口不是打断重跑，是后续动作的条件变了自然拐弯"). Only when there is no live session to
         # inject into does the legacy cancel + re-run happen.
+        # 2027-01-02 duplex: an utterance that already went through DuplexCoordinator carries a
+        # disposition. "interrupt" = fresh turn replacing the old one -> scoped preempt (no inject).
+        # "none" = fresh turn -> no preempt, and a busy branch defers to duplex.pending (never drop).
         injected = False
-        if trigger.priority == Priority.USER and not trigger.no_cancel:
+        legacy_preempt = False
+        if trigger.priority == Priority.USER and disp is None and not trigger.no_cancel:
             injected = self._try_inject(trigger)
             if injected:
                 # the utterance landed in the branch's in-flight live session: the running turn keeps
                 # going with the changed condition (no re-run, no cancel), so this dispatch is done.
                 return True
+            legacy_preempt = True
+        preempt = legacy_preempt or (trigger.priority == Priority.USER and disp == "interrupt")
         with self._lock:
             branch = self._branches.get(branch_name)
             if branch is None:
@@ -107,7 +142,7 @@ class Router:
             # immediately. The other chat brain and the coord brain are never cancelled by a user
             # utterance. A voice segment (trigger.no_cancel) never cancels anything - it just joins
             # the queue, so a long speech split by endpointing never loses the half being answered.
-            if trigger.priority == Priority.USER and not trigger.no_cancel and not injected:
+            if preempt:
                 self._cancel.set()
                 if self._engine is not None and branch.session_id:
                     try:
@@ -122,7 +157,7 @@ class Router:
         # new utterance runs. Coord / worker branches run in their own threads and keep going -
         # a heartbeat model call never delays the user's reply. Wait OUTSIDE the lock (the
         # worker's finally needs it). A voice segment waits too but is never cancelled.
-        if trigger.priority == Priority.USER and not trigger.no_cancel and not injected:
+        if preempt:
             deadline = time.monotonic() + 2.0
             while self.is_busy(branch_name) and time.monotonic() < deadline:
                 time.sleep(0.02)
@@ -133,6 +168,10 @@ class Router:
             if branch is None:
                 return False
             if branch.busy:
+                # duplex-dispatched utterances are never dropped: park them in duplex.pending so the
+                # orchestrator loop dispatches them when the branch frees up.
+                if disp is not None and self._defer_to_duplex(trigger):
+                    return True
                 # a non-USER trigger while the branch is busy: drop it (the branch is already
                 # working; the next poll will re-evaluate if it still matters). For a worker
                 # slot this is the "no stealing" rule: the running directive keeps the slot.
@@ -213,9 +252,11 @@ class Router:
         if not text.strip():
             return False
         try:
-            self._engine.live_post_frame(handle, text)
+            ok = self._engine.live_post_frame(handle, text)
         except Exception:
             return False
+        if ok is False:
+            return False                        # engine refused / session gone: fall back to cancel+rerun
         self._tl.append("note", {"why": f"router: injected into in-flight live session ({branch_name}): {text[:120]}",
                                  "branch": branch_name, "injected": True})
         return True

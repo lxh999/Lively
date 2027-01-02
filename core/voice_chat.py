@@ -122,6 +122,16 @@ class VoiceChat:
         # reply finishes, the buffered speech is transcribed and dispatched like any other segment.
         self._barge = []          # int16 frames captured during TTS playback
         self._barge_peak = 0.0    # loudest frame energy in the buffer (gate check on flush)
+        # 2027-01-02 真全双工: aec (echo canceller) makes the mic always-on; residual speech over TTS
+        # fires a barge signal (duplex.on_barge -> playback stops <150ms) and rolling partials
+        # (on_partial -> ASR partial -> duplex partial event, never classified).
+        self._aec = None
+        self.last_partial = ""
+        self._partial_inflight = False
+        self._partial_last_t = 0.0
+        self._barge_active = False
+        self._barge_onset = 0.0
+        self.duplex_mode = "half"   # "full" (AEC) | "half" (legacy mute_check)
 
     @property
     def speaking(self) -> bool:
@@ -163,10 +173,19 @@ class VoiceChat:
                 "no_signal": bool(self.active and self._active_since
                                   and time.monotonic() - self._active_since > 5.0
                                   and self.energy_peak < 1.0),
+                "aec": self._aec is not None,
+                "duplex_mode": self.duplex_mode,
+                "last_partial": self.last_partial,
                 "tts": self._tts_stats(),
             }
         data["muted"] = _tts_busy(tts)
         data["services"] = services_status()
+        try:
+            d = getattr(self.orch, "duplex", None)
+            if d is not None:
+                data["duplex"] = d.snapshot()
+        except Exception:
+            pass
         return data
 
     def _tts_stats(self) -> dict:
@@ -245,6 +264,14 @@ class VoiceChat:
             except Exception:
                 pass
             self._mic = None
+        # 2027-01-02: stop feeding the AEC reference tee when the call ends
+        if self._aec is not None and self.tts is not None:
+            try:
+                self.tts.set_reference_cb(None)
+            except Exception:
+                pass
+            self._aec = None
+        self.duplex_mode = "half"
         self.active = False
         self.status = "idle"
         self.energy_last = 0.0
@@ -294,19 +321,52 @@ class VoiceChat:
                     from tts2 import TTSEngine2
                     tts = TTSEngine2(base_url="http://127.0.0.1:%d" % TTS_PORT, device=dev)
                     tts.start()
+                    try:
+                        self.orch.set_tts(tts)
+                    except Exception:
+                        pass
                 except Exception:
                     tts = None
-            mic = _voice_mod.MicListener(
-                on_speech=lambda pcm, sr: self._on_speech(asr, pcm, sr),
-                mute_check=lambda: _tts_busy(tts),
-                energy_cb=self._on_energy,
-            )
+            # 2027-01-02 真全双工: AEC module (echo canceller). Available -> mic always on, residual
+            # VAD/energy/barge/partials; unavailable / self-test failed -> legacy half-duplex.
+            aec = None
+            try:
+                import aec as _aec_mod
+                aec = _aec_mod.create_echo_canceller()
+            except Exception:
+                aec = None
+            if aec is not None and tts is not None and hasattr(tts, "set_reference_cb"):
+                try:
+                    tts.set_reference_cb(aec.push_reference)   # TTS playback -> AEC reference tee
+                except Exception:
+                    aec = None
+            if aec is not None:
+                self.duplex_mode = "full"
+                mic = _voice_mod.MicListener(
+                    on_speech=lambda pcm, sr: self._on_speech(asr, pcm, sr),
+                    energy_cb=self._on_energy,
+                    aec=aec,
+                    on_barge_signal=self._on_barge_signal,
+                    on_partial=self._on_partial_pcm,
+                )
+            else:
+                self.duplex_mode = "half"
+                mic = _voice_mod.MicListener(
+                    on_speech=lambda pcm, sr: self._on_speech(asr, pcm, sr),
+                    mute_check=lambda: _tts_busy(tts),
+                    energy_cb=self._on_energy,
+                )
             # fast endpointing: 200ms of silence ends the utterance (legacy default 450ms)
             mic._stop_silence_frames = max(1, 200 // mic.frame_ms)
             mic._pad_frames = max(1, 300 // mic.frame_ms)
-            # Barge-in: while TTS speaks, keep recording instead of dropping the frames, so the
-            # second half of a sentence spoken over the reply is not lost (the "只听半句" bug).
-            mic._barge_cb = lambda pcm: self._on_barge(pcm)
+            # Barge-in (half-duplex fallback only): while TTS speaks, keep recording instead of dropping
+            # the frames, so the second half of a sentence spoken over the reply is not lost. In full
+            # duplex the residual speech reaches on_speech directly (barge signal + live VAD path).
+            if aec is None:
+                mic._barge_cb = lambda pcm: self._on_barge(pcm)
+            else:
+                mic._barge_cb = None
+            self._aec = aec
             mic.start()
             # 1.2s noise floor -> adaptive gate. Use the 25th percentile (not the max):
             # opening a device emits a click/pop and startup TTS may already be playing,
@@ -369,6 +429,68 @@ class VoiceChat:
         # ASR blocks ~1.5s; run off the sounddevice callback thread so capture never stalls.
         threading.Thread(target=self._transcribe_and_dispatch,
                          args=(asr, pcm, sr), daemon=True).start()
+
+    def _on_barge_signal(self) -> None:
+        """MicListener (audio thread): residual speech energy over TTS -> barge NOW.
+
+        Stops playback within milliseconds (duplex.on_barge -> tts.cancel_current) and marks the turn
+        as barged; the final transcript's classification (backchannel/steer/interrupt) decides what's next.
+        """
+        now = time.monotonic()
+        self._barge_active = True
+        self._barge_onset = now
+        try:
+            self.orch.note_speech_start()
+        except Exception:
+            pass
+        d = getattr(self.orch, "duplex", None)
+        if d is not None:
+            try:
+                d.on_barge()
+                return
+            except Exception:
+                pass
+        if self.tts is not None:
+            try:
+                self.tts.cancel_current()
+            except Exception:
+                pass
+
+    def _on_partial_pcm(self, pcm: bytes) -> None:
+        """MicListener rolling window (~every 200ms) -> ASR partial -> duplex partial event."""
+        if not pcm or len(pcm) < 3200:          # shorter than ~0.1s: nothing to recognize
+            return
+        now = time.monotonic()
+        with self._lock:
+            if self._partial_inflight or (now - self._partial_last_t) < 0.15:
+                return
+            self._partial_inflight = True
+            self._partial_last_t = now
+            asr = self._asr
+        if asr is None:
+            with self._lock:
+                self._partial_inflight = False
+            return
+
+        def _work() -> None:
+            try:
+                text = (asr.transcribe(self._boost(pcm), 16000) or "").strip()
+                if text:
+                    with self._lock:
+                        dup = (text == self.last_partial)
+                        self.last_partial = text
+                    if not dup:
+                        try:
+                            self.orch.note_voice_partial(text)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._partial_inflight = False
+
+        threading.Thread(target=_work, daemon=True, name="lively-partial").start()
 
     def _on_barge(self, pcm: bytes) -> None:
         """A frame captured while TTS was speaking: buffer it for the barge-in flush."""

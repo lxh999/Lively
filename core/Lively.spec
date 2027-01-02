@@ -3,7 +3,10 @@ from PyInstaller.utils.hooks import collect_submodules
 
 hiddenimports = ['dxcam', 'dxcam.processor.numpy_processor', 'comtypes', 'PIL.Image',
                  'numpy', 'sounddevice', 'webrtcvad', 'config', 'asr', 'voice',
-                 'fast_loop', 'executor_desktop', 'stream_sampler']
+                 'fast_loop', 'executor_desktop', 'stream_sampler',
+                 # 2027-01-02 真全双工: duplex.py (orch 直接 import，显式列出防 --clean 分析遗漏)
+                 # and aec.py (imported lazily inside voice_chat._start_worker's try/except)
+                 'duplex', 'aec']
 hiddenimports += collect_submodules('dxcam')
 
 

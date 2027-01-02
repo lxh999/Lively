@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import threading
 import time
 import urllib.request
@@ -112,11 +113,214 @@ class EngineClient:
              reasoning_effort: str | None = None, enable_thinking: bool | None = None) -> EngineReply | Iterator[str]:
         raise NotImplementedError
 
+    # -- live sessions (思考全双工): mutable handle + incremental consume + cancel -----
+    def live_start(self, messages: list[dict], *, session: str | None = None,
+                   max_tokens: int = 512, image_b64: str | None = None,
+                   temperature: float = 0.1, enable_thinking: bool | None = None,
+                   reasoning_effort: str | None = None, reply_id: str = "",
+                   branch: str = "") -> "LiveHandle":
+        raise NotImplementedError
+
+    def live_post_frame(self, handle: "LiveHandle", text: str, ts: float | None = None,
+                        image: str | None = None) -> bool:
+        raise NotImplementedError
+
+    def live_consume(self, handle: "LiveHandle", on_delta: Callable[[str], None] | None = None,
+                     on_reasoning: Callable[[str], None] | None = None,
+                     timeout: float = 0.0) -> EngineReply:
+        raise NotImplementedError
+
+    def cancel_live(self, handle: "LiveHandle") -> bool:
+        raise NotImplementedError
+
     def close(self) -> None:
         pass
 
 
+# --------------------------------------------------------------------------- live handle
+
+class LiveHandle:
+    """Mutable shared handle for ONE live session (思考全双工的地基, 2027-01-02).
+
+    Attribute access is the primary API:
+      rid        engine request id (filled when the stream's live_start event arrives)
+      session    session name the engine knows this live session by (for /v1/live/frame)
+      reply_id   Lively reply id this session belongs to (duplex turn bookkeeping)
+      branch     Lively branch (chat1/chat2/workerN) running this session
+      done       threading.Event set when the SSE stream ended (any reason)
+      cancelled  threading.Event set by cancel_live(): stop consuming + drop the connection
+      text       list of content deltas in arrival order (accumulate)
+      reasoning  list of reasoning (thinking) deltas
+      segments   list of {"idx","text","final"} emitted for this session (observability)
+      frames     list of {"text","ts","image"} frames posted to this session
+      finish     finish reason ("stop" / "length" / "cancelled" / "")
+
+    Dict-style access is kept for legacy callers: handle["done"], handle["frames"],
+    handle["session"], handle.get("_rec") ... . The old `cancelled` bool copy became an Event;
+    `handle["cancelled"]` still returns a bool (is_set()).
+    """
+
+    __slots__ = ("rid", "session", "reply_id", "branch", "done", "cancelled", "text",
+                 "reasoning", "segments", "frames", "finish", "_rec", "_lock", "_resp", "key")
+
+    def __init__(self, session: str, *, reply_id: str = "", branch: str = "", key: str = "") -> None:
+        self.rid: str | None = None
+        self.session = session
+        self.reply_id = reply_id
+        self.branch = branch
+        self.key = key or session
+        self.done = threading.Event()
+        self.cancelled = threading.Event()
+        self.text: list[str] = []
+        self.reasoning: list[str] = []
+        self.segments: list[dict] = []
+        self.frames: list[dict] = []
+        self.finish: str = ""
+        self._resp = None
+        self._lock = threading.Lock()
+        self._rec = {"rid": None, "resp": None, "done": self.done, "frames": self.frames,
+                     "text": self.text, "reasoning": self.reasoning, "segments": self.segments,
+                     "finish": "", "cond": threading.Condition(), "handle": self, "key": self.key}
+
+    # -- dict compatibility --
+    def __getitem__(self, key: str):
+        if key == "_rec":
+            return self._rec
+        if key == "cancelled":
+            return self.cancelled.is_set()
+        if key in ("rid", "session", "reply_id", "branch", "done", "text", "reasoning",
+                   "segments", "frames", "finish", "key"):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def get(self, key: str, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key) -> bool:
+        try:
+            self[key]
+            return True
+        except KeyError:
+            return False
+
+    # -- notification (sub-ms wake-up for incremental consumers) --
+    def notify(self) -> None:
+        c = self._rec.get("cond")
+        if c is not None:
+            with c:
+                c.notify_all()
+
+    def wait(self, timeout: float = 0.02) -> None:
+        c = self._rec.get("cond")
+        if c is None:
+            time.sleep(timeout)
+            return
+        with c:
+            c.wait(timeout)
+
+    def mark_done(self, finish: str = "") -> None:
+        if finish and not self.finish:
+            self.finish = finish
+        if self.cancelled.is_set() and not self.finish:
+            self.finish = "cancelled"
+        self._rec["finish"] = self.finish
+        self.done.set()
+        self.notify()
+
+
+def _abort_http_response(resp) -> None:
+    """Drop an in-flight HTTP response so the server sees the client hang up (its client-cancel fires)."""
+    try:
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+        try:
+            resp.close()
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _live_consume_common(handle: LiveHandle, on_delta: Callable[[str], None] | None = None,
+                         on_reasoning: Callable[[str], None] | None = None,
+                         timeout: float = 0.0) -> EngineReply:
+    """Incrementally hand every new delta to the callbacks and block until the session is done
+    (or `timeout` seconds pass). Works for both BasaltEngine and MockEngine handles."""
+    if handle is None:
+        return EngineReply(text="", finish="no_session")
+    seen_t = 0
+    seen_r = 0
+    t0 = time.monotonic()
+    deadline = (t0 + timeout) if (timeout and timeout > 0) else 0.0
+    while True:
+        buf = handle.text
+        while seen_t < len(buf):
+            piece = buf[seen_t]
+            seen_t += 1
+            if on_delta is not None:
+                try:
+                    on_delta(piece)
+                except Exception:
+                    pass
+        rb = handle.reasoning
+        while seen_r < len(rb):
+            piece = rb[seen_r]
+            seen_r += 1
+            if on_reasoning is not None:
+                try:
+                    on_reasoning(piece)
+                except Exception:
+                    pass
+        if handle.done.is_set():
+            break
+        if deadline and time.monotonic() >= deadline:
+            break
+        remain = 0.05 if not deadline else max(0.0, min(0.05, deadline - time.monotonic()))
+        handle.wait(remain)
+    finish = handle.finish or ("cancelled" if handle.cancelled.is_set() else "stop")
+    return EngineReply(text="".join(handle.text), reasoning="".join(handle.reasoning),
+                       finish=finish, latency_s=time.monotonic() - t0)
+
+
 # --------------------------------------------------------------------------- basalt
+
+
+def live_start_body(messages: list[dict], *, session: str | None = None,
+                    max_tokens: int = 512, image_b64: str | None = None,
+                    temperature: float = 0.1, enable_thinking: bool | None = None,
+                    reasoning_effort: str | None = None) -> dict:
+    """The /v1/live/start request body. 2027-01-02: basalt's live path now forwards max_tokens,
+    enable_thinking and reasoning_effort to the generation (and keeps an answer-room reserve when
+    thinking), so all three are sent explicitly here.  Back-compat: no switch and no effort keeps
+    reasoning_effort="low" as before; enable_thinking=False sends only the switch; enable_thinking=True
+    sends the switch plus reasoning_effort (or "low" when no effort was named)."""
+    msgs = messages
+    if image_b64:
+        content = [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}},
+            {"type": "text", "text": messages[-1]["content"]},
+        ]
+        msgs = messages[:-1] + [{"role": messages[-1]["role"], "content": content}]
+    body: dict = {"messages": msgs, "max_tokens": max_tokens, "temperature": temperature, "stream": True}
+    if session:
+        body["session"] = session
+    if enable_thinking is False:
+        body["enable_thinking"] = False
+    else:
+        if enable_thinking is True:
+            body["enable_thinking"] = True
+        if reasoning_effort or enable_thinking is None:
+            body["reasoning_effort"] = reasoning_effort or "low"
+    return body
 
 
 class BasaltEngine(EngineClient):
@@ -152,62 +356,59 @@ class BasaltEngine(EngineClient):
     def live_start(self, messages: list[dict], *, session: str | None = None,
                    max_tokens: int = 512, image_b64: str | None = None,
                    temperature: float = 0.1, enable_thinking: bool | None = None,
-                   reasoning_effort: str | None = None) -> dict:
+                   reasoning_effort: str | None = None, reply_id: str = "",
+                   branch: str = "") -> LiveHandle:
         """Open a streaming live session (basalt /v1/live/start, SSE) and return IMMEDIATELY.
 
-        The SSE stream is consumed on a background thread, so the caller gets the handle while the reply is
-        still generating: frames posted meanwhile (live_post_frame) steer the running reply (the engine stops
-        at its own pace, appends the frame after the tokens written so far, and continues - a changed
-        condition, not a restart), and the router can inject a USER utterance into the in-flight session
-        (the "changed condition, not a restart" path). The reply is drained by live_consume(), which waits
-        for the done event the stream thread sets when the SSE ends.
-
-        Returns a handle dict: {"rid", "session", "frames" (list of {"text","ts"} the caller appends to),
-        "done" (Event set when the reply ends), "cancelled", "_rec"}."""
-        msgs = messages
-        if image_b64:
-            content = [
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}},
-                {"type": "text", "text": messages[-1]["content"]},
-            ]
-            msgs = messages[:-1] + [{"role": messages[-1]["role"], "content": content}]
-        body: dict = {"messages": msgs, "max_tokens": max_tokens, "temperature": temperature, "stream": True}
-        if session:
-            body["session"] = session
-        if enable_thinking is False:
-            body["enable_thinking"] = False
-        elif reasoning_effort or enable_thinking is None:
-            body["reasoning_effort"] = reasoning_effort or "low"
+        The SSE stream is consumed on a background thread that appends every content / reasoning delta to
+        the returned LiveHandle (`handle.text` / `handle.reasoning`, with a condition notify so consumers
+        wake within ~1ms). Frames posted meanwhile (live_post_frame) steer the running reply: the engine
+        stops at its own pace, appends the frame after the tokens written so far, and continues (a changed
+        condition, not a restart). `cancel_live(handle)` sets handle.cancelled AND drops the HTTP
+        connection, which the server sees as a client hang-up and stops generating (取消).
+        The reply is drained incrementally by live_consume(handle, on_delta=...) or by polling handle.text
+        until handle.done is set."""
+        body = live_start_body(
+            messages, session=session, max_tokens=max_tokens, image_b64=image_b64,
+            temperature=temperature, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort)
         req = urllib.request.Request(
             f"{self._base}/v1/live/start",
             data=json.dumps(body).encode("utf-8"),
             headers=_session_headers(session),
         )
-        key = session or f"__live_{int(time.monotonic() * 1000)}__"
-        handle = {"cancelled": False}
-        done = threading.Event()
-        rec = {"rid": None, "resp": None, "handle": handle, "done": done,
-               "frames": [], "text": [], "reasoning": [], "finish": ""}
         with self._live_lock:
-            self._live[key] = rec
+            key = session or f"__live__{int(time.monotonic() * 1000)}"
+            base_key = key
+            n = 1
+            while key in self._live:
+                n += 1
+                key = f"{base_key}#{n}"
+            handle = LiveHandle(session or key, reply_id=reply_id, branch=branch, key=key)
+            self._live[key] = handle
+        rec = handle._rec
 
         def stream():
-            """Consume the SSE reply on a background thread: append text/reasoning as they arrive, set done
-            when the stream ends. Frames the caller appends to rec["frames"] while this runs are picked up by
-            the engine's own injection path (basalt reads them mid-generation); this thread only records the
-            reply."""
+            """Consume the SSE reply on a background thread: append text/reasoning as they arrive, notify
+            incremental consumers, set done when the stream ends. Frames the caller posts via
+            live_post_frame() go straight to the engine's /v1/live/frame (basalt reads them mid-generation);
+            this thread only records the reply."""
             try:
                 resp = urllib.request.urlopen(req, timeout=self._timeout)
             except Exception:
                 with self._live_lock:
-                    if self._live.get(key) is rec:
+                    if self._live.get(key) is handle:
                         self._live.pop(key, None)
-                done.set()
+                handle.mark_done("error")
                 return
+            with handle._lock:
+                handle._resp = resp
             rec["resp"] = resp
             try:
+                if handle.cancelled.is_set():
+                    _abort_http_response(resp)
+                    return
                 for raw in resp:
-                    if handle["cancelled"]:
+                    if handle.cancelled.is_set():
                         break
                     line = raw.decode("utf-8", "replace").strip()
                     if not line or not line.startswith("data:"):
@@ -221,50 +422,58 @@ class BasaltEngine(EngineClient):
                         continue
                     typ = d.get("type")
                     if typ == "live_start":
-                        rec["rid"] = d.get("request_id")
+                        handle.rid = d.get("request_id")
+                        rec["rid"] = handle.rid
                     elif typ == "event":
                         kind = d.get("kind")
                         text = d.get("text") or ""
                         if kind == "content" and text:
-                            rec["text"].append(text)
+                            handle.text.append(text)
+                            handle.notify()
                         elif kind == "reasoning" and text:
-                            rec["reasoning"].append(text)
+                            handle.reasoning.append(text)
+                            handle.notify()
                     elif typ == "done":
-                        rec["finish"] = d.get("finish", "")
+                        handle.finish = d.get("finish", "") or handle.finish
+            except Exception:
+                pass                                  # cancelled / dropped connection: end the stream quietly
             finally:
+                handle._resp = None
+                rec["resp"] = None
                 try:
                     resp.close()
                 except Exception:
                     pass
-                done.set()
                 with self._live_lock:
-                    if self._live.get(key) is rec:
+                    if self._live.get(key) is handle:
                         self._live.pop(key, None)
+                handle.mark_done()
 
         threading.Thread(target=stream, name=f"live-{key}", daemon=True).start()
-        return {"rid": None, "session": key, "frames": rec["frames"], "done": done,
-                "cancelled": handle["cancelled"], "_rec": rec}
+        return handle
 
-    def live_post_frame(self, handle: dict, text: str, ts: float | None = None,
-                        image: str | None = None) -> None:
+    def live_post_frame(self, handle: LiveHandle, text: str, ts: float | None = None,
+                        image: str | None = None) -> bool:
         """Post a condition update to the RUNNING live session (basalt /v1/live/frame).
 
         The engine injects it mid-generation: it stops at its own pace, appends the frame after the tokens
         written so far, and the reply continues - the model sees the new condition on its next action
-        instead of being restarted. The frame is also appended to handle["frames"] (the session's local
-        queue, used by the mock and for callers that batch frames). `image` is a data: URL of the frame's
-        pixels: the engine encodes it and shows the model the new screen, not just a description of it."""
-        if not text and not image:
-            return
+        instead of being restarted. The frame is also appended to handle.frames (local log, and the queue
+        the mock engine consumes). Returns True when the frame was accepted by the engine, False when the
+        session is gone / cancelled / the request failed (never raises, never silently swallows a failure
+        as success)."""
+        if handle is None or (not text and not image):
+            return False
+        if handle.cancelled.is_set() or handle.done.is_set():
+            return False
         ts = ts if ts is not None else time.time()
         try:
-            handle["frames"].append({"text": text, "ts": ts, "image": image})
+            handle.frames.append({"text": text, "ts": ts, "image": image})
         except Exception:
-            pass
-        # send it to the engine so a RUNNING session actually picks it up mid-generation
-        sess = handle.get("session")
+            return False
+        sess = handle.session
         if not sess:
-            return
+            return False
         try:
             frame = {"text": text or "", "ts": ts}
             if image:
@@ -276,24 +485,36 @@ class BasaltEngine(EngineClient):
                 headers={"Content-Type": "application/json"},
             )
             urllib.request.urlopen(req, timeout=5).close()
+            return True
         except Exception:
-            pass                                   # a dead/finished session: the frame is simply dropped
+            return False                              # dead/finished session or network error: report it
 
-    def live_consume(self, handle: dict, on_delta: Callable[[str], None] | None = None,
+    def live_consume(self, handle: LiveHandle, on_delta: Callable[[str], None] | None = None,
                      on_reasoning: Callable[[str], None] | None = None,
                      timeout: float = 0.0) -> EngineReply:
-        """Block until the live session ends (its SSE stream drains), then return the full reply. Frames
-        posted meanwhile steer the reply; the returned text is everything the model wrote across all passes."""
-        rec = handle.get("_rec")
-        if rec is None:
-            return EngineReply(text="", finish="no_session")
-        if timeout > 0:
-            rec["done"].wait(timeout)
-        else:
-            rec["done"].wait()
-        return EngineReply(text="".join(rec["text"]), reasoning="".join(rec["reasoning"]),
-                           finish=rec["finish"] or ("cancelled" if handle.get("cancelled") else "stop"),
-                           latency_s=0.0)
+        """Incrementally hand each new delta to on_delta/on_reasoning and block until the live session
+        ends (its SSE stream drains), then return the full reply. Frames posted meanwhile steer the
+        reply; the returned text is everything the model wrote across all passes."""
+        return _live_consume_common(handle, on_delta, on_reasoning, timeout)
+
+    def cancel_live(self, handle: LiveHandle) -> bool:
+        """Cancel one live session: mark it cancelled and drop its SSE connection so the server stops
+        generating now (basalt watches the client socket and sets its cancel event on hang-up)."""
+        if handle is None:
+            return False
+        return self._cancel_live_handle(handle)
+
+    def _cancel_live_handle(self, handle: LiveHandle) -> bool:
+        try:
+            handle.cancelled.set()
+            with handle._lock:
+                resp = handle._resp
+            if resp is not None:
+                _abort_http_response(resp)
+            handle.notify()
+            return True
+        except Exception:
+            return False
 
     def live_available(self) -> bool:
         """True when the engine exposes the /v1/live/* routes (basalt >= the live-service build)."""
@@ -319,6 +540,16 @@ class BasaltEngine(EngineClient):
                 targets = [h] if h else []
             for h in targets:
                 h["cancelled"] = True
+        # 2027-01-02: scoped cancel also aborts in-flight LIVE sessions (by session name / reply_id /
+        # branch / registry key), so cancelling a chat brain really stops its live generation.
+        try:
+            with self._live_lock:
+                live_targets = [h for k, h in self._live.items()
+                                if scope is None or scope in (k, h.session, h.reply_id, h.branch)]
+            for h in live_targets:
+                self._cancel_live_handle(h)
+        except Exception:
+            pass
 
     def chat_stream(self, messages: list[dict], *, on_delta: Callable[[str], None] | None = None,
                     on_reasoning: Callable[[str], None] | None = None,
@@ -525,61 +756,89 @@ class MockEngine(EngineClient):
     def live_start(self, messages: list[dict], *, session: str | None = None,
                    max_tokens: int = 512, image_b64: str | None = None,
                    temperature: float = 0.1, enable_thinking: bool | None = None,
-                   reasoning_effort: str | None = None) -> dict:
+                   reasoning_effort: str | None = None, reply_id: str = "",
+                   branch: str = "") -> LiveHandle:
         """Open a mock live session: streams the responder's text in small pieces so a caller can post frames
         mid-generation and see them steer the reply (the mock re-renders the reply with any frames posted so
-        far, like basalt's inject_update). Returns the same handle shape as BasaltEngine.live_start."""
+        far, like basalt's inject_update). Returns the same LiveHandle shape as BasaltEngine.live_start."""
         text, reasoning = self._responder(messages, session)
-        key = session or f"__live_{int(time.monotonic() * 1000)}__"
-        handle = {"cancelled": False}
-        done = threading.Event()
-        rec = {"rid": None, "resp": None, "handle": handle, "done": done,
-               "frames": [], "text": [], "reasoning": [], "finish": ""}
         with self._live_lock:
-            self._live[key] = rec
+            key = session or f"__live__{int(time.monotonic() * 1000)}"
+            base_key = key
+            n = 1
+            while key in self._live:
+                n += 1
+                key = f"{base_key}#{n}"
+            handle = LiveHandle(session or key, reply_id=reply_id, branch=branch, key=key)
+            handle.rid = f"mock-{key}"
+            handle._rec["rid"] = handle.rid
+            self._live[key] = handle
 
         def stream():
-            n = len(text)
-            step = max(1, n // 24)          # ~24 pieces, enough granularity to interleave frames
-            i = 0
-            while i < n and not handle["cancelled"]:
-                piece = text[i:i + step]
-                i += step
-                rec["text"].append(piece)
-                if rec["frames"]:
-                    # a frame arrived mid-generation: the mock appends it as a visible note, mirroring
-                    # basalt (frame becomes a new user turn after the tokens written so far)
-                    f = rec["frames"].pop(0)
-                    rec["text"].append(f"\n[frame ts={f.get('ts')}] {f.get('text')}")
-                time.sleep(0.01)
-            if not handle["cancelled"]:
-                rec["finish"] = "stop"
-            done.set()
+            try:
+                if reasoning:
+                    handle.reasoning.append(reasoning)
+                    handle.notify()
+                n_ch = len(text)
+                step = max(1, n_ch // 24)          # ~24 pieces, enough granularity to interleave frames
+                i = 0
+                while i < n_ch and not handle.cancelled.is_set():
+                    piece = text[i:i + step]
+                    i += step
+                    handle.text.append(piece)
+                    handle.notify()
+                    if handle.frames:
+                        # a frame arrived mid-generation: the mock appends it as a visible note, mirroring
+                        # basalt (frame becomes a new user turn after the tokens written so far)
+                        try:
+                            f = handle.frames.pop(0)
+                        except IndexError:
+                            f = None
+                        if f is not None:
+                            handle.text.append(f"\n[frame ts={f.get('ts')}] {f.get('text')}")
+                            handle.notify()
+                    time.sleep(0.01)
+                handle.mark_done("" if handle.cancelled.is_set() else "stop")
+            finally:
+                with self._live_lock:
+                    if self._live.get(key) is handle:
+                        self._live.pop(key, None)
 
         threading.Thread(target=stream, daemon=True).start()
-        return {"rid": None, "session": key, "frames": rec["frames"], "done": done,
-                "cancelled": handle["cancelled"], "_rec": rec}
+        return handle
 
-    def live_post_frame(self, handle: dict, text: str, ts: float | None = None,
-                        image: str | None = None) -> None:
-        if not text and not image:
-            return
+    def live_post_frame(self, handle: LiveHandle, text: str, ts: float | None = None,
+                        image: str | None = None) -> bool:
+        if handle is None or (not text and not image):
+            return False
+        if handle.cancelled.is_set() or handle.done.is_set():
+            return False
         try:
-            handle["frames"].append({"text": text, "ts": ts if ts is not None else time.time(),
-                                     "image": image})
+            handle.frames.append({"text": text, "ts": ts if ts is not None else time.time(),
+                                  "image": image})
+            return True
         except Exception:
-            pass
+            return False
 
-    def live_consume(self, handle: dict, on_delta: Callable[[str], None] | None = None,
+    def live_consume(self, handle: LiveHandle, on_delta: Callable[[str], None] | None = None,
                      on_reasoning: Callable[[str], None] | None = None,
                      timeout: float = 0.0) -> EngineReply:
-        rec = handle.get("_rec")
-        if rec is None:
-            return EngineReply(text="", finish="no_session")
-        rec["done"].wait(timeout if timeout > 0 else None)
-        return EngineReply(text="".join(rec["text"]), reasoning="".join(rec["reasoning"]),
-                           finish=rec["finish"] or ("cancelled" if handle.get("cancelled") else "stop"),
-                           latency_s=self._latency)
+        rep = _live_consume_common(handle, on_delta, on_reasoning, timeout)
+        rep.latency_s = self._latency
+        return rep
+
+    def cancel_live(self, handle: LiveHandle) -> bool:
+        if handle is None:
+            return False
+        return self._cancel_live_handle(handle)
+
+    def _cancel_live_handle(self, handle: LiveHandle) -> bool:
+        try:
+            handle.cancelled.set()
+            handle.notify()
+            return True
+        except Exception:
+            return False
 
     def live_available(self) -> bool:
         return True
@@ -594,6 +853,16 @@ class MockEngine(EngineClient):
                 targets = [h] if h else []
             for h in targets:
                 h["cancelled"] = True
+        # 2027-01-02: scoped cancel also aborts in-flight LIVE sessions (by session name / reply_id /
+        # branch / registry key), so cancelling a chat brain really stops its live generation.
+        try:
+            with self._live_lock:
+                live_targets = [h for k, h in self._live.items()
+                                if scope is None or scope in (k, h.session, h.reply_id, h.branch)]
+            for h in live_targets:
+                self._cancel_live_handle(h)
+        except Exception:
+            pass
 
     def chat(self, messages: list[dict], *, model: str = "", max_tokens: int = 256,
              temperature: float = 0.1, session: str | None = None,

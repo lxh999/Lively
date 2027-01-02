@@ -22,6 +22,7 @@ themselves, and the coord brain's thinking is never cancelled by a user utteranc
 """
 
 from __future__ import annotations
+import itertools
 import os
 
 import json
@@ -384,7 +385,7 @@ class WorkerAgent:
         # register the in-flight session so the router can inject a USER utterance into it (a changed
         # condition bends the running reply; it is not cancelled and re-run). Only when the session
         # actually opened (handle is a dict) - a failed start must not register a dead handle.
-        if self._router is not None and isinstance(handle, dict):
+        if self._router is not None and handle is not None:
             try:
                 self._router.register_live(self._session, handle)
             except Exception:
@@ -851,6 +852,107 @@ def _parse_json_action(text: str) -> dict | None:
 # --------------------------------------------------------------------------- brains
 
 
+_REPLY_SEQ = itertools.count(1)
+_SENT_END = "。！？；!?;\n"
+_SOFT_END = "，,、：: \t"
+
+
+class _ThinkStripper:
+    """Stateful filter that drops inline `<think>…</think>` spans from a content delta stream.
+
+    Measured 2027-01-02 on basalt 35B `/v1/live/start`: after a mid-generation frame injection the
+    re-rendered prompt makes the model emit its re-think as plain content ("…18<think>用户改主意了…</think>1、2…"),
+    which would otherwise be spoken aloud by TTS. Handles tags split across deltas; text inside is dropped."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self.inside = False
+        self.buf = ""
+
+    def feed(self, s: str) -> str:
+        if not s:
+            return ""
+        self.buf += s
+        out: list[str] = []
+        while self.buf:
+            if self.inside:
+                j = self.buf.find(self._CLOSE)
+                if j < 0:
+                    keep = len(self._CLOSE) - 1
+                    self.buf = self.buf[-keep:] if len(self.buf) > keep else self.buf
+                    break
+                self.buf = self.buf[j + len(self._CLOSE):]
+                self.inside = False
+            else:
+                j = self.buf.find(self._OPEN)
+                if j >= 0:
+                    out.append(self.buf[:j])
+                    self.buf = self.buf[j + len(self._OPEN):]
+                    self.inside = True
+                    continue
+                # no full open tag: emit all but a tail that could be a prefix of "<think>"
+                keep = 0
+                for k in range(1, min(len(self._OPEN) - 1, len(self.buf)) + 1):
+                    if self._OPEN.startswith(self.buf[-k:]):
+                        keep = k
+                if keep:
+                    out.append(self.buf[:-keep])
+                    self.buf = self.buf[-keep:]
+                else:
+                    out.append(self.buf)
+                    self.buf = ""
+                break
+        return "".join(out)
+
+    def flush(self) -> str:
+        r = "" if self.inside else self.buf
+        self.buf = ""
+        self.inside = False
+        return r
+
+
+def _cut_ready(buf: str, seg_max: int) -> tuple[list[str], str]:
+    """Cut speakable segments off the front of `buf`: a sentence terminator ends a segment; a long
+    clause without one is cut at the last soft punctuation (or at seg_max chars) so speech starts
+    before a rambling sentence ends. Returns (segments, rest)."""
+    segs: list[str] = []
+    buf = buf or ""
+    guard = 0
+    while buf and guard < 200:
+        guard += 1
+        idx = -1
+        for c in _SENT_END:
+            k = buf.find(c)
+            if k >= 0 and (idx < 0 or k < idx):
+                idx = k
+        if idx >= 0:
+            seg = buf[:idx + 1].strip()
+            buf = buf[idx + 1:]
+            if seg:
+                segs.append(seg)
+            continue
+        if seg_max > 0 and len(buf) >= seg_max:
+            head = buf[:seg_max]
+            cut = -1
+            for c in _SOFT_END:
+                k = head.rfind(c)
+                if k > cut:
+                    cut = k
+            if cut >= seg_max // 3:
+                seg = head[:cut + 1].strip()
+                buf = buf[cut + 1:]
+            else:
+                seg = head.strip()
+                buf = buf[seg_max:]
+            if seg:
+                segs.append(seg)
+            continue
+        break
+    return segs, buf
+
+
 class ChatBrainWorker:
     """对话主脑 (chat brain): the front end the user talks to.
 
@@ -858,7 +960,15 @@ class ChatBrainWorker:
 
     It gets the full treatment: complete reasoning (medium), a long output budget, the full timeline context - and, unlike the coord brain, it is the branch whose in-flight answer is cancelled when the user interrupts with a new utterance (router's scoped cancel), so the chat stays responsive.
 
-    Two instances (chat1 / chat2) share this class with different session ids; the orchestrator rotates between them so a long utterance split by VAD endpointing lands half on one and half on the other.
+    2027-01-02 对话全双工 (duplex): when a DuplexCoordinator is attached, the reply runs on the engine's
+    LIVE path (思考全双工): live_start -> register_live -> slice-wise consumption. Sentences are streamed
+    out as `reply_segment` events the moment they complete (TTS speaks sentence by sentence instead of
+    waiting for the whole reply), steer supplements from duplex.inbox are injected mid-generation via
+    live_post_frame (reply_id unchanged, no new turn), and an interrupt cancels the live session
+    immediately (aborted reply keeps the spoken segments, new utterance starts a fresh turn). When the
+    live path is unavailable/fails the blocking chat_stream fallback still emits reply_segment events.
+    Two instances (chat1 / chat2) share this class with different session ids; a whole turn stays on ONE
+    brain (rotation only picks the brain of a NEW turn).
     """
 
     SYSTEM = (
@@ -886,18 +996,27 @@ class ChatBrainWorker:
     # trigger ratio - 20% of the 512K context (~102K tokens) - so its prompts stay short and
     # its turns quick; the back end (deep reasoning) keeps 50% (~256K).
     HISTORY_TOKEN_BUDGET = int(os.environ.get("LIVELY_CHAT_TOKEN_BUDGET", "16384"))  # 2026-12-28: 102K -> 16K, keep chat KV inside VRAM resident
+    SEG_MAX = int(os.environ.get("LIVELY_SEG_MAX_CHARS", "36"))      # cut a run-on clause into a segment after N chars
+    PARTIAL_EMIT_S = 0.15                                            # rate limit for final=False reply_segment revisions
+    LIVE_DEADLINE_S = 180.0
 
     def __init__(self, engine: EngineClient, *, session_id: str = "lively-chat",
-                 vision=None, on_text_delta: Callable[[str], None] | None = None) -> None:
+                 vision=None, on_text_delta: Callable[[str], None] | None = None,
+                 router=None, duplex=None) -> None:
         self._engine = engine
         self._session = session_id
         self._vision = vision
         self._on_text_delta = on_text_delta
+        self._router = router
+        self._duplex = duplex
+        self.live_enabled = True
 
     def __call__(self, trigger: Trigger, tl: Timeline) -> None:
         self._answer_user(trigger, tl)
 
-    def _answer_user(self, trigger: Trigger, tl: Timeline) -> None:
+    # -- prompt -------------------------------------------------------------------
+
+    def _build_prompt(self, trigger: Trigger, tl: Timeline) -> tuple[str, str, str | None]:
         # full timeline context (the chat brain sees everything that happened), compressed to the
         # front-end trigger ratio so the prompt stays short
         snap = _snapshot(tl, {"screen", "user_speech", "action", "action_result",
@@ -913,7 +1032,50 @@ class ChatBrainWorker:
                            ("看", "屏幕", "画面", "图", "桌面", "显示", "截图", "窗口", "这是", "什么在"))
         image_b64 = (self._vision.image_b64()
                      if self._vision is not None and wants_vision else None)
-        prompt = f"Timeline:\n{snap}\n\nUser says: {user_text}\nRespond:"
+        extra = ""
+        if self._duplex is not None:
+            try:
+                said = self._duplex.last_interrupted_context(within_s=6.0)
+            except Exception:
+                said = ""
+            if said:
+                extra = ("\n[上一轮回复被用户打断，已播到：" + said[:120] + "。如果用户是在追问/改口，"
+                         "直接衔接，不要重复已经说过的内容。]")
+        prompt = f"Timeline:\n{snap}{extra}\n\nUser says: {user_text}\nRespond:"
+        return prompt, user_text, image_b64
+
+    # -- entry ----------------------------------------------------------------------
+
+    def _answer_user(self, trigger: Trigger, tl: Timeline) -> None:
+        prompt, user_text, image_b64 = self._build_prompt(trigger, tl)
+        if self._duplex is None:
+            self._answer_legacy(trigger, tl, user_text, prompt, image_b64)
+            return
+        reply_id = f"{self._session}-{next(_REPLY_SEQ)}"
+        self._duplex.on_reply_start(reply_id, self._session)
+        try:
+            need_fallback = self._answer_live(trigger, tl, reply_id, user_text, prompt, image_b64)
+            if need_fallback:
+                self._answer_fallback(trigger, tl, reply_id, user_text, prompt, image_b64)
+        except Exception as e:  # noqa: BLE001 - a broken turn must still close its turn state
+            try:
+                tl.append("note", {"why": f"chat live path failed: {type(e).__name__}: {e}"[:240],
+                                   "branch": self._session, "reply_id": reply_id})
+            except Exception:
+                pass
+            try:
+                self._answer_fallback(trigger, tl, reply_id, user_text, prompt, image_b64)
+            except Exception:
+                try:
+                    self._duplex.on_reply_end(reply_id, aborted=True, text="", to_user=user_text,
+                                              since_trigger_ms=int((time.monotonic() - trigger.t) * 1000))
+                except Exception:
+                    pass
+
+    # -- legacy (no duplex attached: unit tests / direct use) ----------------------------
+
+    def _answer_legacy(self, trigger: Trigger, tl: Timeline, user_text: str, prompt: str,
+                       image_b64: str | None) -> None:
         first = {"t": None}
 
         def _on_delta(piece: str) -> None:
@@ -937,6 +1099,260 @@ class ChatBrainWorker:
         tl.append("reply", {"text": text, "reasoning": reply.reasoning, "to_user": user_text,
                             "since_trigger_ms": int((time.monotonic() - trigger.t) * 1000),
                             "first_token_ms": first_ms, **({"action": action} if action else {})})
+
+    # -- duplex live path (思考全双工 + 按句流式) ----------------------------------------------
+
+    def _answer_live(self, trigger: Trigger, tl: Timeline, reply_id: str, user_text: str,
+                     prompt: str, image_b64: str | None) -> bool:
+        """Streaming live path. Returns True when the caller must still answer via _answer_fallback
+        (live unavailable, or the live stream ended degenerate with no content)."""
+        duplex = self._duplex
+        messages = [{"role": "system", "content": self.SYSTEM}, {"role": "user", "content": prompt}]
+        handle = None
+        if self.live_enabled:
+            try:
+                # 2027-01-02: basalt's live path now forwards max_tokens / enable_thinking / reasoning_effort to
+                # the generation (D:\basalt\src\basalt\docs\live_passthrough.md) and keeps an answer-room reserve
+                # when thinking. The temporary enable_thinking=False workaround for the fixed 512-token cap (which
+                # squeezed medium thinking to zero content) is reverted: thinking is on again with the chat
+                # brain's REASONING effort, the full MAX_TOKENS cap, and finish=stop reported by the server.
+                # _ThinkStripper and the no-content -> chat_stream fallback stay as safety nets.
+                handle = self._engine.live_start(
+                    messages, session=self._session, max_tokens=self.MAX_TOKENS, temperature=0.4,
+                    image_b64=image_b64, enable_thinking=True, reasoning_effort=self.REASONING,
+                    reply_id=reply_id, branch=self._session)
+            except Exception:
+                handle = None
+        if handle is None:
+            self._answer_fallback(trigger, tl, reply_id, user_text, prompt, image_b64)
+            return False
+        duplex.attach_handle(reply_id, handle)
+        if self._router is not None:
+            try:
+                self._router.register_live(self._session, handle)
+            except Exception:
+                pass
+
+        seg_max = self.SEG_MAX
+        next_idx = 0
+        pending = ""
+        json_hold = ""
+        in_json = False
+        acc: list[str] = []
+        segs_text: list[str] = []
+        seen = 0
+        t_first: float | None = None
+        last_partial = 0.0
+        aborted = False
+        deadline = time.monotonic() + self.LIVE_DEADLINE_S
+        stripper = _ThinkStripper()      # basalt live may leak "<think>…</think>" as content after a frame injection
+
+        def _emit(txt: str, final: bool = True) -> bool:
+            nonlocal next_idx
+            txt = (txt or "").strip()
+            if not txt:
+                return False
+            ok = duplex.on_segment(reply_id, next_idx, txt, final)
+            if final:
+                next_idx += 1
+                if ok:
+                    segs_text.append(txt)
+            return ok
+
+        def _emit_text(src_text: str) -> None:
+            cuts, rest = _cut_ready(src_text, seg_max)
+            for seg in cuts:
+                _emit(seg, True)
+            if rest.strip():
+                _emit(rest.strip(), True)
+
+        try:
+            while True:
+                # 1. interrupted? (duplex.interrupt cancelled the handle too)
+                if duplex.is_interrupted(reply_id) or handle.cancelled.is_set():
+                    aborted = True
+                    break
+                # 2. steer inbox -> inject into the running live session (engine merges at its next window)
+                for stext in duplex.take_inbox(reply_id):
+                    try:
+                        ok = self._engine.live_post_frame(handle, f"[用户补充] {stext}", ts=time.time())
+                    except Exception:
+                        ok = False
+                    try:
+                        tl.append("note", {"why": f"chat steer -> live_post_frame ok={bool(ok)}: {stext[:80]}",
+                                           "branch": self._session, "reply_id": reply_id})
+                    except Exception:
+                        pass
+                # 3. consume new deltas
+                rec = handle.get("_rec") or {}
+                buf = rec.get("text")
+                if buf is None:
+                    buf = handle.text
+                new_piece = False
+                while seen < len(buf):
+                    piece = buf[seen]
+                    seen += 1
+                    piece = stripper.feed(piece)
+                    if not piece:
+                        continue
+                    new_piece = True
+                    if t_first is None:
+                        t_first = time.monotonic()
+                    acc.append(piece)
+                    if self._on_text_delta is not None:
+                        try:
+                            self._on_text_delta(piece)
+                        except Exception:
+                            pass
+                    if in_json:
+                        json_hold += piece
+                        continue
+                    pending += piece
+                    k = pending.find("{")
+                    if k >= 0:
+                        # possible trailing action JSON: speak what came before, hold the rest until the end
+                        head = pending[:k]
+                        json_hold = pending[k:]
+                        pending = ""
+                        in_json = True
+                        _emit_text(head)
+                if new_piece and not in_json and pending:
+                    cuts, pending = _cut_ready(pending, seg_max)
+                    for seg in cuts:
+                        _emit(seg, True)
+                    now = time.monotonic()
+                    if pending.strip() and (now - last_partial) >= self.PARTIAL_EMIT_S and seen < len(buf) + 1:
+                        last_partial = now
+                        duplex.on_segment(reply_id, next_idx, pending.strip(), False)
+                # 4. done?
+                if handle.done.is_set():
+                    buf = (handle.get("_rec") or {}).get("text")
+                    if buf is None:
+                        buf = handle.text
+                    if seen >= len(buf):
+                        break
+                    continue
+                if time.monotonic() > deadline:
+                    aborted = True
+                    break
+                handle.wait(0.02)
+
+            # -- flush the tail (skipped when interrupted: the cut-off text is not spoken) --
+            action = None
+            if not aborted:
+                tail = stripper.flush()
+                if tail:
+                    acc.append(tail)
+                    if in_json:
+                        json_hold += tail
+                    else:
+                        pending += tail
+                    new_piece = True
+                    if t_first is None:
+                        t_first = time.monotonic()
+                if pending.strip():
+                    _emit_text(pending)
+                    pending = ""
+                if in_json and json_hold.strip():
+                    spoken_head, action = _split_action_json(json_hold)
+                    if action is not None:
+                        if spoken_head.strip():
+                            _emit(spoken_head, True)
+                    else:
+                        _emit_text(json_hold)
+                    json_hold = ""
+                full_raw = "".join(acc)
+                text, parsed_action = _split_action_json(full_raw)
+                if parsed_action is not None:
+                    action = parsed_action
+                if not segs_text and text.strip():
+                    # nothing streamed as a segment (e.g. a one-word reply before done): still deliver it
+                    _emit(text, True)
+            else:
+                text = "".join(segs_text)
+                action = None
+        except Exception as e:  # noqa: BLE001
+            aborted = True
+            text = "".join(segs_text)
+            action = None
+            try:
+                tl.append("note", {"why": f"chat live loop error: {type(e).__name__}: {e}"[:240],
+                                   "branch": self._session, "reply_id": reply_id})
+            except Exception:
+                pass
+        if self._router is not None:
+            try:
+                self._router.unregister_live(self._session)
+            except Exception:
+                pass
+        try:
+            rec = handle.get("_rec") or {}
+            reasoning = "".join(rec.get("reasoning") or [])
+        except Exception:
+            reasoning = ""
+        # Degenerate live finish (no content at all, e.g. finish="length" with only reasoning): do not close the
+        # turn - fall back to the blocking chat_stream path with the same reply_id/turn.  With basalt's live
+        # passthrough + answer-room reserve this should be rare; the safety net stays.
+        if not aborted and not segs_text and not text.strip() and not handle.cancelled.is_set():
+            try:
+                tl.append("note", {"why": f"chat live produced no content (finish={handle.finish!r}, "
+                                           f"reasoning_chars={len(reasoning)}); falling back to chat_stream",
+                                   "branch": self._session, "reply_id": reply_id})
+            except Exception:
+                pass
+            return True
+        first_ms = int((t_first - trigger.t) * 1000) if t_first else None
+        duplex.on_reply_end(
+            reply_id, aborted=aborted, text=text, reasoning=reasoning, to_user=user_text,
+            since_trigger_ms=int((time.monotonic() - trigger.t) * 1000),
+            first_token_ms=first_ms, action=action)
+        return False
+
+    # -- fallback: blocking chat_stream, still emits reply_segment per sentence -----------------
+
+    def _answer_fallback(self, trigger: Trigger, tl: Timeline, reply_id: str, user_text: str,
+                         prompt: str, image_b64: str | None) -> None:
+        duplex = self._duplex
+        first = {"t": None}
+
+        def _on_delta(piece: str) -> None:
+            if first["t"] is None:
+                first["t"] = time.monotonic()
+            if self._on_text_delta is not None:
+                try:
+                    self._on_text_delta(piece)
+                except Exception:
+                    pass
+
+        text, reasoning, action = "", "", None
+        try:
+            reply = self._engine.chat_stream(
+                [{"role": "system", "content": self.SYSTEM}, {"role": "user", "content": prompt}],
+                on_delta=_on_delta, session=self._session, max_tokens=self.MAX_TOKENS,
+                temperature=0.4, image_b64=image_b64, reasoning_effort=self.REASONING,
+            )
+            text, action = _split_action_json(reply.text)
+            reasoning = reply.reasoning
+        except Exception as e:  # noqa: BLE001
+            try:
+                tl.append("note", {"why": f"chat fallback failed: {type(e).__name__}: {e}"[:240],
+                                   "branch": self._session, "reply_id": reply_id})
+            except Exception:
+                pass
+        aborted = duplex.is_interrupted(reply_id)
+        if text.strip() and not aborted:
+            cuts, rest = _cut_ready(text, self.SEG_MAX)
+            segs = list(cuts) + ([rest.strip()] if rest.strip() else [])
+            for i, seg in enumerate(segs):
+                duplex.on_segment(reply_id, i, seg, True)
+        elif aborted:
+            text = ""
+            action = None
+        first_ms = int((first["t"] - trigger.t) * 1000) if first["t"] else None
+        duplex.on_reply_end(
+            reply_id, aborted=aborted, text=text, reasoning=reasoning, to_user=user_text,
+            since_trigger_ms=int((time.monotonic() - trigger.t) * 1000),
+            first_token_ms=first_ms, action=action, fallback=True)
 
 
 def _split_action_json(text: str) -> tuple[str, dict | None]:

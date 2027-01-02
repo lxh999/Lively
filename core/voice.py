@@ -377,7 +377,12 @@ class MicListener:
     def __init__(self, on_speech: Callable[[bytes, int], None],
                  device=None, sr=None, aggressiveness=None,
                  mute_check: Optional[Callable[[], bool]] = None,
-                 energy_cb: Optional[Callable[[float], None]] = None):
+                 energy_cb: Optional[Callable[[float], None]] = None,
+                 aec=None,
+                 on_barge_signal: Optional[Callable[[], None]] = None,
+                 on_partial: Optional[Callable[[bytes], None]] = None,
+                 partial_interval_s: float = 0.2,
+                 partial_window_s: float = 2.5):
         if sd is None or webrtcvad is None:
             raise RuntimeError("sounddevice / webrtcvad 未安装")
         self.on_speech = on_speech
@@ -385,6 +390,28 @@ class MicListener:
         self.mute_check = mute_check
         # 能量回调（每音频块一次）：供打断检测用，播报期间也持续上报
         self.energy_cb = energy_cb
+        # 2027-01-02 真全双工：aec 是回声消除器（push_reference 由 TTS 播放层喂参考，
+        # cancel_bytes(mic)->residual）。给了 aec 就进入全双工：播报期间不再屏蔽麦克风，
+        # VAD / 能量 / 能量门限全部作用在「残余信号」上；自听回声被消掉，用户插话保留。
+        # aec 为 None 时行为与旧半双工完全一致。
+        self.aec = aec
+        # 全双工呛声信号：TTS 播报中残余信号能量超门限（用户开口说话）→ 立即回调（停播报，<150ms）
+        self.on_barge_signal = on_barge_signal
+        self.barge_gate = 120.0          # 残余信号 RMS 门限（int16）
+        self.near_factor = 2.2           # 播报中：残余 RMS 须 ≥ max(barge_gate, near_factor×回声尾巴底噪) 才算近端说话
+        self.floor_boot_n = 8            # 底噪 bootstrap：收敛后前 N 个参考活跃块取中位数
+        self._res_floor = None           # 自适应回声尾巴底噪（RMS int16）
+        self._floor_buf = []
+        self._barge_hits = 0
+        self._barge_active = False
+        self._barge_fired_t = 0.0
+        # 流式 partial：滚动保留最近 partial_window_s 的残余音频，每 partial_interval_s 回调一次
+        self.on_partial = on_partial
+        self.partial_interval_s = float(partial_interval_s)
+        self.partial_window_s = float(partial_window_s)
+        self._partial_buf = []
+        self._partial_last_t = 0.0
+        self._speech_recent_t = 0.0
         self.sr = sr or config.AUDIO_SR
         self.device = device if device is not None else _find_device(config.MIC_DEVICE_HINT, "input")
         self.vad = webrtcvad.Vad(aggressiveness if aggressiveness is not None else config.VAD_AGGRESSIVENESS)
@@ -398,7 +425,8 @@ class MicListener:
         self._pad_frames = max(1, config.VAD_SPEECH_PAD_MS // self.frame_ms)
         self._stop_silence_frames = max(1, config.VAD_SILENCE_STOP_MS // self.frame_ms)
         self._max_speech_s = 20.0
-        self.stats = {"sentences": 0}
+        self.stats = {"sentences": 0, "barge_signals": 0, "partials": 0,
+                      "full_duplex": bool(aec is not None), "echo_tail_blocks": 0}
 
     def start(self):
         self._running = True
@@ -432,31 +460,123 @@ class MicListener:
             if not self._running:
                 return
             mono0 = indata[:, 0] if indata.ndim > 1 else indata
-            # 能量上报（始终上报，供打断检测；去抖由回调侧处理）
-            if self.energy_cb is not None:
+            raw0 = mono0.tobytes()
+            tts_busy = bool(self.mute_check and self.mute_check())
+            if self.aec is not None:
+                # ---- 真全双工：麦克风常开，先过 AEC 得到残余信号（消掉 TTS 自听回声） ----
                 try:
-                    e = float(np.sqrt(np.mean(mono0.astype(np.float64) ** 2)))
-                    self.energy_cb(e)
+                    proc = self.aec.cancel_bytes(raw0)
                 except Exception:
-                    pass
-            if self.mute_check and self.mute_check():
-                # TTS 播报中：半双工。默认丢弃本块；若设置了 _barge_cb（Skydive2 语聊的抢话缓冲），
-                # 则把本块交给回调记录，播报结束后补送，避免「后半句被吞」。
-                if getattr(self, "_barge_cb", None) is not None:
+                    proc = raw0
+                if proc is None:
+                    proc = raw0
+                if self.energy_cb is not None:
                     try:
-                        mono_b = indata[:, 0] if indata.ndim > 1 else indata
-                        self._barge_cb(mono_b.tobytes())
+                        self.energy_cb(self._energy(proc))
                     except Exception:
                         pass
-                in_speech = False
-                speech = []
-                ring_pad = []
-                silence_run = 0
-                return
-            # indata: (frames, channels) int16
-            mono = indata[:, 0] if indata.ndim > 1 else indata
+                now = time.time()
+                # (0) 回声尾巴守卫（2027-01-02 实测）：AEC 收敛后残余能量只剩混合的 ~6%（ERLE≈13-15 dB），
+                # 但 webrtcvad 仍会把这种低电平(-46dB)语音状残余判成"说话"，且残余基准随播放音量变化。
+                # 规则：播报中只有 AEC 已收敛、且残余 RMS 明显高于"回声尾巴底噪"（自适应中位数底噪 × near_factor）
+                # 才算用户近端开口；否则当回声尾巴丢弃：不报 barge、不进 VAD/partial → 0 条回声被转成用户句子。
+                # 底噪 floor：每次播报从收敛后的前 floor_boot_n 个参考活跃块取中位数做 bootstrap，之后只在
+                # "判为尾巴"的参考活跃块上做慢速 EMA（判为近端时冻结，避免把用户声音学进底噪）。
+                echo_tail = False
+                if tts_busy:
+                    try:
+                        res_rms = self._energy(proc)
+                        stats_fn = getattr(self.aec, "stats", None)
+                        if not callable(stats_fn):
+                            # 理想化假 AEC（无 stats，如测试替身）：残余即近端，不需要回声尾巴守卫
+                            echo_tail = False
+                            self._res_floor = None
+                            self._floor_buf = []
+                        else:
+                            ast = stats_fn()
+                            converged = bool(ast.get("converged", getattr(self.aec, "converged", False)))
+                            ref_active = bool(ast.get("ref_active", True))
+                            if not converged:
+                                echo_tail = True
+                            else:
+                                if self._res_floor is None:
+                                    if ref_active and res_rms > 0:
+                                        self._floor_buf.append(res_rms)
+                                        if len(self._floor_buf) >= self.floor_boot_n:
+                                            self._res_floor = float(np.median(self._floor_buf))
+                                    near_i = False
+                                else:
+                                    thr = max(self.barge_gate, self.near_factor * self._res_floor)
+                                    near_i = (res_rms >= thr) and (res_rms >= self.barge_gate)
+                                    if ref_active and not near_i:
+                                        self._res_floor = 0.92 * self._res_floor + 0.08 * res_rms
+                                echo_tail = not near_i
+                    except Exception:
+                        echo_tail = False
+                    if echo_tail:
+                        self.stats["echo_tail_blocks"] = self.stats.get("echo_tail_blocks", 0) + 1
+                else:
+                    self._res_floor = None
+                    self._floor_buf = []
+                # (a) 播报中残余语音能量超过门限 -> 呛声信号（立即停播报），一次爆发只报一次
+                if self.on_barge_signal is not None:
+                    if tts_busy:
+                        if self._barge_active and (now - self._barge_fired_t) > 0.35:
+                            self._barge_active = False      # previous burst is over: re-arm
+                            self._barge_hits = 0
+                        try:
+                            e_res = 0.0 if echo_tail else self._energy(proc)
+                        except Exception:
+                            e_res = 0.0
+                        if e_res >= self.barge_gate:
+                            self._barge_hits += 1
+                            if self._barge_hits >= 2 and not self._barge_active:
+                                self._barge_active = True
+                                self._barge_fired_t = now
+                                self.stats["barge_signals"] += 1
+                                try:
+                                    self.on_barge_signal()
+                                except Exception as e:
+                                    print("[mic] on_barge_signal 回调失败: %s" % e)
+                        elif not self._barge_active:
+                            self._barge_hits = 0
+                    else:
+                        self._barge_active = False
+                        self._barge_hits = 0
+                if echo_tail:
+                    # 残余只是回声尾巴：和半双工一样丢弃本块（不进 VAD、不发 partial、不攒句子）
+                    in_speech = False
+                    speech = []
+                    ring_pad = []
+                    silence_run = 0
+                    return
+                mono = np.frombuffer(proc, dtype=np.int16)
+                raw = proc
+            else:
+                # 能量上报（始终上报，供打断检测；去抖由回调侧处理）
+                if self.energy_cb is not None:
+                    try:
+                        e = float(np.sqrt(np.mean(mono0.astype(np.float64) ** 2)))
+                        self.energy_cb(e)
+                    except Exception:
+                        pass
+                if tts_busy:
+                    # TTS 播报中：半双工。默认丢弃本块；若设置了 _barge_cb（Skydive2 语聊的抢话缓冲），
+                    # 则把本块交给回调记录，播报结束后补送，避免「后半句被吞」。
+                    if getattr(self, "_barge_cb", None) is not None:
+                        try:
+                            self._barge_cb(raw0)
+                        except Exception:
+                            pass
+                    in_speech = False
+                    speech = []
+                    ring_pad = []
+                    silence_run = 0
+                    return
+                mono = mono0
+                raw = raw0
+                now = time.time()
             # 按帧长切分（输入块可能不等于帧长，这里按字节重新切）
-            raw = mono.tobytes()
             flen = self.frame_len * 2  # int16
             for i in range(0, len(raw) - flen + 1, flen):
                 frame = raw[i:i + flen]
@@ -464,6 +584,25 @@ class MicListener:
                     is_speech = self.vad.is_speech(frame, self.sr)
                 except Exception:
                     is_speech = False
+                # (b) 流式 partial：滚动窗口 + 节流回调（只上报，不分类不迁移回合状态）
+                if self.on_partial is not None:
+                    self._partial_buf.append((now, frame))
+                    keep = int(self.partial_window_s * 1000 / self.frame_ms) + 2
+                    while len(self._partial_buf) > keep:
+                        self._partial_buf.pop(0)
+                    try:
+                        if is_speech or self._energy(frame) >= self.barge_gate:
+                            self._speech_recent_t = now
+                    except Exception:
+                        pass
+                    if (now - self._partial_last_t) >= self.partial_interval_s and \
+                       (now - self._speech_recent_t) <= 1.0 and self._partial_buf:
+                        self._partial_last_t = now
+                        self.stats["partials"] += 1
+                        try:
+                            self.on_partial(b"".join(f for (_t, f) in self._partial_buf))
+                        except Exception:
+                            pass
 
                 if not in_speech:
                     ring_pad.append(frame)

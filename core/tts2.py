@@ -52,7 +52,35 @@ class TTSEngine2:
         self._speaking = threading.Event()
         self._cancel = threading.Event()
         self._playback_until = 0.0
+        self._on_spoken = None          # fn(meta) when a segment actually starts playing (duplex on_spoken)
+        self._ref_cb = None             # fn(float32 mono @16k) echo reference tee for the AEC (full duplex)
+        self._playing_meta = None
         self.stats = {"say_calls": 0, "first_chunk_ms": [], "total_ms": [], "underruns": 0}
+
+    # -- duplex hooks (2027-01-02) --
+    def set_on_spoken(self, fn) -> None:
+        """Report when a queued segment starts playing: fn({"reply_id":..,"idx":..}) (duplex.on_spoken)."""
+        self._on_spoken = fn
+
+    def set_reference_cb(self, fn) -> None:
+        """Echo reference tee: fn(float32 mono array, 16kHz) for every block written to the device."""
+        self._ref_cb = fn
+
+    def _feed_ref(self, block: np.ndarray) -> None:
+        """Hand what we are about to play to the AEC as its reference signal (32k -> 16k)."""
+        cb = self._ref_cb
+        if cb is None:
+            return
+        try:
+            b = np.ascontiguousarray(block, dtype=np.float32).reshape(-1)
+            if b.size >= 2:
+                n = (b.size // 2) * 2
+                b16 = 0.5 * (b[:n:2] + b[1:n:2])
+            else:
+                b16 = b
+            cb(b16)
+        except Exception:
+            pass
 
     # -- lifecycle --
     def start(self) -> None:
@@ -80,12 +108,15 @@ class TTSEngine2:
             self._stream = None
 
     # -- public API (compatible with Skydive1 TTSEngine) --
-    def say(self, text: str) -> None:
+    def say(self, text: str, reply_id: str | None = None, idx: int | None = None) -> None:
+        """Queue a sentence for playback. Optional (reply_id, idx) tag the segment so the player can
+        report it as spoken (duplex on_spoken) - needed for '已说到…' after an interrupt."""
         text = (text or "").strip()
         if not text:
             return
         self.stats["say_calls"] += 1
-        self._q.put(text)
+        meta = {"reply_id": reply_id, "idx": idx} if reply_id else None
+        self._q.put((text, meta))
 
     def say_blocking(self, text: str, timeout: float = 60.0) -> None:
         self.say(text)
@@ -103,6 +134,7 @@ class TTSEngine2:
 
     def cancel_current(self) -> None:
         self._cancel.set()
+        self._playback_until = 0.0          # playback stops now: report not-speaking immediately
         try:
             while True:
                 self._q.get_nowait()
@@ -113,20 +145,26 @@ class TTSEngine2:
     def _loop(self) -> None:
         while self._running:
             try:
-                text = self._q.get(timeout=0.5)
+                item = self._q.get(timeout=0.5)
             except queue.Empty:
                 continue
-            self._speak(text)
+            if isinstance(item, tuple):
+                text, meta = item
+            else:
+                text, meta = item, None
+            self._speak(text, meta)
 
     def _write(self, block: np.ndarray) -> None:
         try:
             self._stream.write(block.reshape(-1, 1))
         except Exception:
             pass  # device switched/stopped: skip, never crash the player
+        self._feed_ref(block)               # echo reference: what the speaker is playing right now
 
-    def _speak(self, text: str) -> None:
+    def _speak(self, text: str, meta: dict | None = None) -> None:
         self._cancel.clear()
         self._speaking.set()
+        self._playing_meta = meta
         t0 = time.time()
         params = urllib.parse.urlencode({"text": text, "avatarId": self.avatar, "speed": self.speed})
         url = self.base + "/api/tts/predict-stream?" + params
@@ -174,6 +212,11 @@ class TTSEngine2:
                         self.stats["first_chunk_ms"].append(first_ms)
                         if len(self.stats["first_chunk_ms"]) > 100:
                             self.stats["first_chunk_ms"] = self.stats["first_chunk_ms"][-100:]
+                        if self._on_spoken is not None and meta:
+                            try:
+                                self._on_spoken(dict(meta))      # this segment is now being spoken
+                            except Exception:
+                                pass
                     else:
                         try:
                             item = chunks.get(timeout=0.02)
@@ -220,6 +263,7 @@ class TTSEngine2:
         finally:
             self._speaking.clear()
             self._cancel.clear()
+            self._playing_meta = None
             self._playback_until = time.time() + 0.6
             dt = (time.time() - t0) * 1000
             self.stats["total_ms"].append(dt)
